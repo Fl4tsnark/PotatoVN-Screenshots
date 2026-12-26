@@ -1,0 +1,3932 @@
+using System.Diagnostics;
+using GalgameManager.Models;
+using GalgameManager.WinApp.Base.Contracts;
+using GalgameManager.WinApp.Base.Contracts.NavigationApi;
+using GalgameManager.WinApp.Base.Contracts.NavigationApi.NavigateParameters;
+using GalgameManager.WinApp.Base.Models;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using PotatoVN.ScreenshotAlbum.Models;
+using PotatoVN.ScreenshotAlbum.Services;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Core;
+using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
+using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
+
+namespace PotatoVN.ScreenshotAlbum.UI;
+
+public sealed class ScreenshotAlbumPage : Page
+{
+    private static readonly HashSet<ScreenshotAlbumPage> ActivePages = new();
+    private static readonly List<WeakReference<ScreenshotAlbumPage>> AllInstances = new();
+    private static readonly object ActivePagesLock = new();
+    private static readonly SolidColorBrush WhiteBrush = new(Color.FromArgb(255, 255, 255, 255));
+    private static readonly SolidColorBrush GoldBrush = new(Color.FromArgb(255, 251, 191, 36));
+
+    // Preserved across sidebar tab switches so navigating away and back never resets filter/scroll or stutters.
+    private static string _persistedActiveView = "grid";
+    private static string? _persistedSelectedGameKey;
+    private static string _persistedMediaFilter = "all";
+    private static string _persistedSearchText = string.Empty;
+    private static double _persistedScrollOffset;
+    private static AlbumSettings? _cachedSettings;
+    private static List<ScreenshotRecord>? _cachedRecords;
+    private static List<HostGameInfo>? _cachedGames;
+    private static Dictionary<Guid, HostGameInfo>? _cachedGamesByUuid;
+    private static long _cachedIndexWriteTicks;
+    private static bool _cacheValid;
+
+    private readonly Grid _root;
+    private readonly Grid _header;
+    private readonly Grid _headerLayout;
+    private readonly StackPanel _headerLeft;
+    private readonly StackPanel _headerActions;
+    private readonly Button _gridViewButton;
+    private readonly Button _gamesViewButton;
+    private readonly Button _gameFilterButton;
+    private readonly TextBlock _gameFilterText;
+    private readonly FontIcon _gameFilterChevron;
+    private readonly StackPanel _gameActionsPanel;
+    private readonly Border _gameActionsDivider;
+    private readonly Button _openGameFolderButton;
+    private readonly Button _openGameDetailButton;
+    private readonly Button _mediaFilterButton;
+    private readonly TextBlock _mediaFilterText;
+    private readonly FontIcon _mediaFilterChevron;
+    private readonly ToggleMenuFlyoutItem _mediaAllItem;
+    private readonly ToggleMenuFlyoutItem _mediaFavoritesItem;
+    private readonly ToggleMenuFlyoutItem _mediaUnclassifiedItem;
+    private readonly Button _searchToggleButton;
+    private readonly Grid _searchHost;
+    private readonly TextBox _searchBox;
+    private readonly Button _searchClearButton;
+    private readonly Button _selectButton;
+    private readonly Button _historyButton;
+    private readonly Border _selectionCountHost;
+    private readonly TextBlock _selectionCountText;
+    private readonly Button _selectAllButton;
+    private readonly Button _batchAssignButton;
+    private readonly Button _batchFavoriteButton;
+    private readonly Button _batchDeleteButton;
+    private readonly Button _doneSelectingButton;
+    private readonly ScrollViewer _scrollViewer;
+    private readonly StackPanel _contentPanel;
+    private readonly StackPanel _gridViewHost;
+    private readonly StackPanel _gamesViewHost;
+    private readonly ViewportLazyLoader _gridLazyLoader;
+    private readonly ViewportLazyLoader _gamesLazyLoader;
+    private readonly LightboxOverlay _lightbox;
+    private readonly HistoryOrganizerOverlay _historyOverlay;
+
+    private readonly List<TileRef> _tileRefs = new();
+    private readonly HashSet<string> _selectedRecordIds = new(StringComparer.Ordinal);
+    private List<ScreenshotRecord> _records = new();
+    private List<HostGameInfo> _games = new();
+    private Dictionary<Guid, HostGameInfo> _gamesByUuid = new();
+    private List<ScreenshotRecord> _visibleGridRecords = new();
+    private AlbumSettings _settings = new();
+
+    private FrameworkElement? _windowRootElement;
+    private CancellationTokenSource? _gridViewCts;
+    private CancellationTokenSource? _gamesViewCts;
+    private CancellationTokenSource? _refreshCts;
+    private CancellationTokenSource? _searchCts;
+    private string _activeView = "grid";
+    private string? _selectedGameKey;
+    private string _mediaFilter = "all";
+    private string _searchText = string.Empty;
+    private Storyboard? _searchStoryboard;
+    private long _renderVersion;
+    private long _gridRenderVersion;
+    private long _gamesRenderVersion;
+    private bool _gridDirty = true;
+    private bool _gamesDirty = true;
+    private double _gridScrollOffset;
+    private double _gamesScrollOffset;
+    private bool _multiSelectMode;
+    private bool _isBatchBusy;
+    private bool _isPageLoaded;
+    private bool _disposed;
+    private bool _dialogOpen;
+    private bool _refreshPending;
+    private bool _updatingToolbar;
+    private bool _suppressSearchChange;
+    private bool _searchExpanded;
+    private ElementTheme _lastAppliedTheme = ElementTheme.Default;
+
+    public ScreenshotAlbumPage()
+    {
+        NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Enabled;
+        lock (ActivePagesLock)
+        {
+            AllInstances.Add(new WeakReference<ScreenshotAlbumPage>(this));
+        }
+
+        Background = null;
+        HorizontalAlignment = HorizontalAlignment.Stretch;
+        VerticalAlignment = VerticalAlignment.Stretch;
+
+        _root = new Grid { Background = null };
+        _root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        _header = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        _header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        _headerLayout = new Grid { ColumnSpacing = 10 };
+        _headerLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _headerLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _headerLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _headerLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        _gridViewButton = CreateViewModeButton("\uE80A", "截图网格");
+        _gridViewButton.Click += (_, _) => SwitchToView("grid");
+        _gamesViewButton = CreateViewModeButton("\uE8FD", "按游戏分组");
+        _gamesViewButton.Click += (_, _) => SwitchToView("games");
+        var viewTogglePair = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        viewTogglePair.Children.Add(_gridViewButton);
+        viewTogglePair.Children.Add(_gamesViewButton);
+
+        _gameFilterText = new TextBlock
+        {
+            Text = "全部游戏",
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _gameFilterChevron = new FontIcon
+        {
+            Glyph = "\uE70D",
+            FontSize = 10,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var gameFilterContent = new Grid { ColumnSpacing = 8 };
+        gameFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        gameFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_gameFilterText, 0);
+        Grid.SetColumn(_gameFilterChevron, 1);
+        gameFilterContent.Children.Add(_gameFilterText);
+        gameFilterContent.Children.Add(_gameFilterChevron);
+        _gameFilterButton = new Button
+        {
+            Content = gameFilterContent,
+            Height = 32,
+            MinWidth = 148,
+            MaxWidth = 260,
+            Padding = new Thickness(12, 0, 10, 1),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius)
+        };
+        _gameFilterButton.Click += async (_, _) => await OpenGameFilterSearchPickerAsync(BuildGameFilterOptions());
+        ToolTipService.SetToolTip(_gameFilterButton, "筛选游戏（按最后运行时间排序）");
+
+        _openGameFolderButton = AlbumTheme.IconButton("\uE838", "打开所在文件夹");
+        _openGameFolderButton.Click += (_, _) => OpenSelectedGameFolder();
+        _openGameDetailButton = AlbumTheme.IconButton("\uE8A7", "打开 PVN 游戏详情");
+        _openGameDetailButton.Click += (_, _) =>
+        {
+            if (ResolveSelectedHostGame() is { } game)
+            {
+                OpenGameDetail(game.Uuid);
+            }
+        };
+        _gameActionsDivider = new Border
+        {
+            Width = 1,
+            Height = 18,
+            Margin = new Thickness(0, 0, 4, 0),
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _gameActionsPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        _gameActionsPanel.Children.Add(_gameActionsDivider);
+        _gameActionsPanel.Children.Add(_openGameFolderButton);
+        _gameActionsPanel.Children.Add(_openGameDetailButton);
+
+        _mediaAllItem = new ToggleMenuFlyoutItem { Text = "全部截图", Tag = "all", IsChecked = true };
+        _mediaFavoritesItem = new ToggleMenuFlyoutItem { Text = "已收藏", Tag = "favorites" };
+        _mediaUnclassifiedItem = new ToggleMenuFlyoutItem { Text = "待归类", Tag = "unclassified" };
+        _mediaAllItem.Click += OnMediaFilterItemClick;
+        _mediaFavoritesItem.Click += OnMediaFilterItemClick;
+        _mediaUnclassifiedItem.Click += OnMediaFilterItemClick;
+        var mediaFilterFlyout = new MenuFlyout
+        {
+            Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedLeft
+        };
+        mediaFilterFlyout.Items.Add(_mediaAllItem);
+        mediaFilterFlyout.Items.Add(_mediaFavoritesItem);
+        mediaFilterFlyout.Items.Add(_mediaUnclassifiedItem);
+        _mediaFilterText = new TextBlock
+        {
+            Text = "全部截图",
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _mediaFilterChevron = new FontIcon
+        {
+            Glyph = "\uE70D",
+            FontSize = 10,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var mediaFilterContent = new Grid { ColumnSpacing = 8 };
+        mediaFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        mediaFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_mediaFilterText, 0);
+        Grid.SetColumn(_mediaFilterChevron, 1);
+        mediaFilterContent.Children.Add(_mediaFilterText);
+        mediaFilterContent.Children.Add(_mediaFilterChevron);
+        _mediaFilterButton = new Button
+        {
+            Content = mediaFilterContent,
+            Width = 128,
+            Height = 32,
+            Padding = new Thickness(12, 0, 10, 1),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+            Flyout = mediaFilterFlyout
+        };
+
+        _headerLeft = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _headerLeft.Children.Add(viewTogglePair);
+        _headerLeft.Children.Add(_gameFilterButton);
+        _headerLeft.Children.Add(_mediaFilterButton);
+        _headerLeft.Children.Add(_gameActionsPanel);
+
+        _searchToggleButton = AlbumTheme.ActionButton("搜索", "\uE721");
+        _searchToggleButton.Height = 32;
+        ToolTipService.SetToolTip(_searchToggleButton, "搜索截图（Ctrl+F）");
+        _searchToggleButton.Click += (_, _) => ExpandSearch(animate: true);
+
+        _searchBox = new TextBox
+        {
+            PlaceholderText = string.Empty,
+            Height = 32,
+            FontSize = 13,
+            Padding = new Thickness(10, 5, 30, 6),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _searchBox.TextChanged += OnSearchTextChanged;
+        _searchBox.KeyDown += (_, args) =>
+        {
+            if (args.Key != VirtualKey.Escape)
+            {
+                return;
+            }
+
+            args.Handled = true;
+            CollapseSearch(clearText: true, animate: true);
+        };
+        _searchBox.LostFocus += (_, _) =>
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_disposed && _searchExpanded && string.IsNullOrWhiteSpace(_searchBox.Text))
+                {
+                    CollapseSearch(clearText: false, animate: true);
+                }
+            });
+        };
+
+        _searchClearButton = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE711", FontSize = 10 },
+            Width = 24,
+            Height = 24,
+            MinWidth = 24,
+            MinHeight = 24,
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0)
+        };
+        AlbumTheme.StyleSubtleButton(_searchClearButton);
+        ToolTipService.SetToolTip(_searchClearButton, "清除并收起搜索");
+        _searchClearButton.Click += (_, _) => CollapseSearch(clearText: true, animate: true);
+
+        _searchHost = new Grid
+        {
+            Height = 32,
+            Width = 0,
+            Opacity = 0,
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _searchHost.Children.Add(_searchBox);
+        _searchHost.Children.Add(_searchClearButton);
+
+        _selectButton = AlbumTheme.ActionButton("选择");
+        _selectButton.Height = 32;
+        _selectButton.Click += (_, _) => EnterSelectionMode();
+        _historyButton = AlbumTheme.ActionButton("整理", "\uE81C");
+        _historyButton.Height = 32;
+        ToolTipService.SetToolTip(_historyButton, "扫描并整理 Magpie / 其他截图工具与重复原图");
+        _historyButton.Click += (_, _) => OpenHistoryOrganizer();
+
+        _selectionCountText = new TextBlock
+        {
+            Text = "已选 0 张",
+            FontSize = 13,
+            TextWrapping = TextWrapping.NoWrap,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _selectionCountHost = new Border
+        {
+            Height = 32,
+            MinWidth = 76,
+            Padding = new Thickness(4, 0, 4, 1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = _selectionCountText
+        };
+        _selectAllButton = AlbumTheme.ActionButton("全选");
+        _selectAllButton.Width = 78;
+        _selectAllButton.MinWidth = 78;
+        _selectAllButton.Height = 32;
+        _selectAllButton.HorizontalContentAlignment = HorizontalAlignment.Center;
+        _selectAllButton.Click += (_, _) => ToggleSelectAllVisible();
+        _batchAssignButton = AlbumTheme.ActionButton("归属", "\uE8EC");
+        _batchAssignButton.Height = 32;
+        ToolTipService.SetToolTip(_batchAssignButton, "将已选截图归属到指定游戏");
+        _batchAssignButton.Click += async (_, _) => await BatchReassignAsync();
+        _batchFavoriteButton = AlbumTheme.IconButton("\uE734", "批量收藏 / 取消收藏");
+        _batchFavoriteButton.Click += async (_, _) => await BatchToggleFavoriteAsync();
+        _batchDeleteButton = AlbumTheme.IconButton("\uE74D", "删除已选截图");
+        _batchDeleteButton.Click += async (_, _) => await BatchDeleteAsync();
+        _doneSelectingButton = AlbumTheme.ActionButton("完成");
+        _doneSelectingButton.Height = 32;
+        _doneSelectingButton.Click += (_, _) => ExitSelectionMode();
+
+        _headerActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        _headerActions.Children.Add(_searchToggleButton);
+        _headerActions.Children.Add(_searchHost);
+        _headerActions.Children.Add(_selectButton);
+        _headerActions.Children.Add(_historyButton);
+        _headerActions.Children.Add(_selectionCountHost);
+        _headerActions.Children.Add(_selectAllButton);
+        _headerActions.Children.Add(_batchAssignButton);
+        _headerActions.Children.Add(_batchFavoriteButton);
+        _headerActions.Children.Add(_batchDeleteButton);
+        _headerActions.Children.Add(_doneSelectingButton);
+
+        Grid.SetColumn(_headerLeft, 0);
+        Grid.SetColumn(_headerActions, 1);
+        _headerLayout.Children.Add(_headerLeft);
+        _headerLayout.Children.Add(_headerActions);
+        _header.Children.Add(_headerLayout);
+        _header.SizeChanged += OnHeaderSizeChanged;
+        Grid.SetRow(_header, 0);
+        _root.Children.Add(_header);
+
+        _contentPanel = new StackPanel
+        {
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Spacing = 14,
+            Padding = new Thickness(0, 4, 22, 24)
+        };
+        _gridViewHost = new StackPanel
+        {
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Spacing = 14
+        };
+        _gamesViewHost = new StackPanel
+        {
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Spacing = 14,
+            Visibility = Visibility.Collapsed
+        };
+        _contentPanel.Children.Add(_gridViewHost);
+        _contentPanel.Children.Add(_gamesViewHost);
+        _scrollViewer = new ScrollViewer
+        {
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = _contentPanel
+        };
+        Grid.SetRow(_scrollViewer, 1);
+        _root.Children.Add(_scrollViewer);
+        _gridLazyLoader = new ViewportLazyLoader(
+            _scrollViewer,
+            () => string.Equals(_activeView, "grid", StringComparison.Ordinal));
+        _gamesLazyLoader = new ViewportLazyLoader(
+            _scrollViewer,
+            () => string.Equals(_activeView, "games", StringComparison.Ordinal));
+
+        _lightbox = new LightboxOverlay(ShowDialogGuardedAsync, OnLightboxClosed, Plugin.SafeLog);
+        Grid.SetRowSpan(_lightbox, 2);
+        Canvas.SetZIndex(_lightbox, 100);
+        _root.Children.Add(_lightbox);
+
+        _historyOverlay = new HistoryOrganizerOverlay(ShowDialogGuardedAsync, OnHistoryOrganizerClosed, Plugin.SafeLog);
+        Grid.SetRowSpan(_historyOverlay, 2);
+        Canvas.SetZIndex(_historyOverlay, 101);
+        _root.Children.Add(_historyOverlay);
+
+        Content = _root;
+
+        Loaded += OnPageLoaded;
+        Unloaded += OnPageUnloaded;
+        ActualThemeChanged += OnActualThemeChanged;
+        PreviewKeyDown += OnPreviewKeyDown;
+
+        UpdateViewToggleStyles();
+        RefreshToolbarTheme();
+        RefreshFilterLabels();
+        RefreshSelectionToolbar();
+    }
+
+    internal static void InvalidateCache()
+    {
+        _cacheValid = false;
+    }
+
+    internal static void CloseActiveInstances()
+    {
+        var pages = new HashSet<ScreenshotAlbumPage>();
+        lock (ActivePagesLock)
+        {
+            foreach (ScreenshotAlbumPage page in ActivePages)
+            {
+                pages.Add(page);
+            }
+
+            for (int index = AllInstances.Count - 1; index >= 0; index--)
+            {
+                if (index >= AllInstances.Count)
+                {
+                    continue;
+                }
+
+                if (AllInstances[index].TryGetTarget(out ScreenshotAlbumPage? page))
+                {
+                    pages.Add(page);
+                }
+                else
+                {
+                    AllInstances.RemoveAt(index);
+                }
+            }
+
+            ActivePages.Clear();
+            AllInstances.Clear();
+        }
+
+        foreach (ScreenshotAlbumPage page in pages)
+        {
+            page.NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled;
+            page.Cleanup(permanently: true);
+        }
+
+        _persistedActiveView = "grid";
+        _persistedSelectedGameKey = null;
+        _persistedMediaFilter = "all";
+        _persistedSearchText = string.Empty;
+        _persistedScrollOffset = 0;
+        _cachedIndexWriteTicks = 0;
+        _cacheValid = false;
+        _cachedRecords = null;
+        _cachedGames = null;
+        _cachedGamesByUuid = null;
+        _cachedSettings = null;
+        ThumbnailLoader.Clear();
+    }
+
+    internal async Task<ContentDialogResult> ShowDialogGuardedAsync(ContentDialog dialog)
+    {
+        if (_dialogOpen || XamlRoot is null)
+        {
+            return ContentDialogResult.None;
+        }
+
+        _dialogOpen = true;
+        try
+        {
+            dialog.XamlRoot = XamlRoot;
+            ElementTheme theme = ResolveCurrentTheme();
+            if (theme is ElementTheme.Dark or ElementTheme.Light)
+            {
+                dialog.RequestedTheme = theme;
+            }
+
+            Style? dialogStyle = AlbumTheme.ResolveContentDialogStyle();
+            if (dialogStyle is not null)
+            {
+                dialog.Style = dialogStyle;
+            }
+
+            return await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"显示对话框失败: {ex.Message}");
+            return ContentDialogResult.None;
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
+    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_dialogOpen)
+        {
+            return;
+        }
+
+        if (e.Key == VirtualKey.F &&
+            (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down &&
+            !_multiSelectMode &&
+            !_lightbox.IsOpen &&
+            !_historyOverlay.IsOpen)
+        {
+            ExpandSearch(animate: true);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == VirtualKey.F5 && !_lightbox.IsOpen && !_historyOverlay.IsOpen)
+        {
+            RefreshAlbum();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == VirtualKey.Escape)
+        {
+            if (_lightbox.IsOpen)
+            {
+                _lightbox.Close();
+                e.Handled = true;
+            }
+            else if (_historyOverlay.IsOpen)
+            {
+                _historyOverlay.CloseFromKeyboard();
+                e.Handled = true;
+            }
+            else if (_multiSelectMode)
+            {
+                ExitSelectionMode();
+                e.Handled = true;
+            }
+
+            return;
+        }
+
+        if (!_lightbox.IsOpen || IsKeyboardFocusInTextBox())
+        {
+            return;
+        }
+
+        switch (e.Key)
+        {
+            case VirtualKey.Left:
+                _lightbox.Navigate(-1);
+                e.Handled = true;
+                break;
+            case VirtualKey.Right:
+                _lightbox.Navigate(1);
+                e.Handled = true;
+                break;
+            case VirtualKey.Delete:
+                _ = _lightbox.RequestDeleteAsync();
+                e.Handled = true;
+                break;
+        }
+    }
+
+    private bool IsKeyboardFocusInTextBox()
+    {
+        try
+        {
+            DependencyObject? focused = FocusManager.GetFocusedElement(XamlRoot) as DependencyObject;
+            while (focused is not null)
+            {
+                if (focused is TextBox)
+                {
+                    return true;
+                }
+
+                focused = VisualTreeHelper.GetParent(focused);
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        bool narrow = args.NewSize.Width < 960;
+        if (narrow == (Grid.GetRow(_headerActions) == 1))
+        {
+            return;
+        }
+
+        Grid.SetRow(_headerActions, narrow ? 1 : 0);
+        Grid.SetColumn(_headerActions, narrow ? 0 : 1);
+        Grid.SetColumnSpan(_headerActions, narrow ? 2 : 1);
+        _headerActions.Margin = narrow ? new Thickness(0, 8, 0, 0) : new Thickness(0);
+        _headerActions.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+    }
+
+    private void OnPageLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        lock (ActivePagesLock)
+        {
+            ActivePages.Add(this);
+        }
+
+        if (Plugin.Archive is { } archive)
+        {
+            archive.IndexChanged -= OnArchiveIndexChanged;
+            archive.IndexChanged += OnArchiveIndexChanged;
+        }
+
+        AttachWindowThemeListener();
+        ApplyCurrentTheme();
+        _isPageLoaded = true;
+
+        long currentIndexTicks = ReadIndexWriteTicks();
+        bool indexUnchanged = currentIndexTicks == _cachedIndexWriteTicks;
+        RestorePersistedUiState();
+        bool restoredFromCache = _cacheValid && indexUnchanged && HasActiveViewContent();
+        if (restoredFromCache && !_refreshPending)
+        {
+            ApplyCachedSnapshot();
+            if (!IsViewDirty(_activeView))
+            {
+                RefreshFilterLabels();
+                RefreshSelectionToolbar();
+                _gridViewCts ??= new CancellationTokenSource();
+                _gamesViewCts ??= new CancellationTokenSource();
+                _gridLazyLoader.Resume(_gridViewCts.Token);
+                _gamesLazyLoader.Resume(_gamesViewCts.Token);
+                return;
+            }
+        }
+
+        if (_cacheValid && indexUnchanged)
+        {
+            ApplyCachedSnapshot();
+        }
+        else
+        {
+            ReloadData();
+        }
+
+        double savedOffset = _persistedScrollOffset;
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isPageLoaded || _disposed)
+            {
+                return;
+            }
+
+            RenderActiveView(resetScroll: false, scrollOffsetOverride: savedOffset);
+        });
+    }
+
+    private void SavePersistedUiState(double? activeScrollOffset = null)
+    {
+        _persistedActiveView = _activeView;
+        _persistedSelectedGameKey = _selectedGameKey;
+        _persistedMediaFilter = _mediaFilter;
+        _persistedSearchText = _searchText;
+        double scrollOffset = activeScrollOffset ?? _scrollViewer.VerticalOffset;
+        if (!double.IsNaN(scrollOffset) && scrollOffset >= 0)
+        {
+            _persistedScrollOffset = scrollOffset;
+            SaveViewScrollOffset(_activeView, scrollOffset);
+        }
+    }
+
+    private void RestorePersistedUiState()
+    {
+        _activeView = string.Equals(_persistedActiveView, "games", StringComparison.Ordinal) ? "games" : "grid";
+        ApplyActiveViewHostVisibility();
+        SetSelectedGameKey(_persistedSelectedGameKey);
+        SetMediaFilterSilently(NormalizeMediaFilter(_persistedMediaFilter));
+        string nextSearchText = _persistedSearchText ?? string.Empty;
+        if (!string.Equals(_searchText, nextSearchText, StringComparison.Ordinal))
+        {
+            _searchText = nextSearchText;
+            MarkAllViewsDirty();
+        }
+
+        if (!string.Equals(_searchBox.Text, _searchText, StringComparison.Ordinal))
+        {
+            _suppressSearchChange = true;
+            try
+            {
+                _searchBox.Text = _searchText;
+            }
+            finally
+            {
+                _suppressSearchChange = false;
+            }
+        }
+
+        UpdateViewToggleStyles();
+        if (!string.IsNullOrWhiteSpace(_searchText))
+        {
+            ExpandSearch(animate: false, focusSearch: false);
+        }
+        else
+        {
+            CollapseSearch(clearText: false, animate: false);
+        }
+    }
+
+    private void ApplyCachedSnapshot()
+    {
+        bool snapshotChanged = !ReferenceEquals(_records, _cachedRecords) ||
+                               !ReferenceEquals(_games, _cachedGames) ||
+                               !ReferenceEquals(_gamesByUuid, _cachedGamesByUuid);
+        _settings = _cachedSettings ?? new AlbumSettings();
+        _records = _cachedRecords ?? new List<ScreenshotRecord>();
+        _games = _cachedGames ?? new List<HostGameInfo>();
+        _gamesByUuid = _cachedGamesByUuid ?? new Dictionary<Guid, HostGameInfo>();
+        if (snapshotChanged)
+        {
+            MarkAllViewsDirty();
+        }
+
+        RefreshFilterLabels();
+        RefreshSelectionToolbar();
+    }
+
+    private void OnPageUnloaded(object sender, RoutedEventArgs e)
+    {
+        SavePersistedUiState();
+        Cleanup(permanently: false);
+    }
+
+    private void Cleanup(bool permanently)
+    {
+        _isPageLoaded = false;
+        if (Plugin.Archive is { } archive)
+        {
+            archive.IndexChanged -= OnArchiveIndexChanged;
+        }
+
+        DetachWindowThemeListener();
+        CancelViewLoads();
+        if (permanently)
+        {
+            _gridLazyLoader.Reset(CancellationToken.None);
+            _gamesLazyLoader.Reset(CancellationToken.None);
+        }
+        else
+        {
+            _gridLazyLoader.Pause();
+            _gamesLazyLoader.Pause();
+        }
+
+        CancelRefresh();
+        CancelSearch();
+        _lightbox.Close(notifyClosed: false);
+        _historyOverlay.CloseForUninstall();
+        _header.Visibility = Visibility.Visible;
+        _scrollViewer.Visibility = Visibility.Visible;
+        lock (ActivePagesLock)
+        {
+            ActivePages.Remove(this);
+            if (permanently)
+            {
+                AllInstances.RemoveAll(reference =>
+                    !reference.TryGetTarget(out ScreenshotAlbumPage? page) ||
+                    ReferenceEquals(page, this));
+            }
+        }
+
+        if (permanently)
+        {
+            _disposed = true;
+            _gridRenderVersion++;
+            _gridDirty = true;
+            _gamesDirty = true;
+            _searchStoryboard?.Stop();
+            _searchStoryboard = null;
+            _gridLazyLoader.Dispose();
+            _gamesLazyLoader.Dispose();
+            _gridViewHost.Children.Clear();
+            _gamesViewHost.Children.Clear();
+            _contentPanel.Children.Clear();
+            _tileRefs.Clear();
+            _gridViewCts = null;
+            _gamesViewCts = null;
+            _refreshCts = null;
+            _searchCts = null;
+        }
+    }
+
+    private void AttachWindowThemeListener()
+    {
+        DetachWindowThemeListener();
+        try
+        {
+            if (Plugin.HostApi?.GetMainWindow()?.Content is FrameworkElement root)
+            {
+                _windowRootElement = root;
+                _windowRootElement.ActualThemeChanged += OnActualThemeChanged;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void DetachWindowThemeListener()
+    {
+        if (_windowRootElement is not null)
+        {
+            _windowRootElement.ActualThemeChanged -= OnActualThemeChanged;
+        }
+
+        _windowRootElement = null;
+    }
+
+    private ElementTheme ResolveCurrentTheme()
+    {
+        if (_windowRootElement?.ActualTheme is ElementTheme.Dark or ElementTheme.Light)
+        {
+            return _windowRootElement.ActualTheme;
+        }
+
+        if (ActualTheme is ElementTheme.Dark or ElementTheme.Light)
+        {
+            return ActualTheme;
+        }
+
+        return Application.Current?.RequestedTheme == ApplicationTheme.Light
+            ? ElementTheme.Light
+            : ElementTheme.Dark;
+    }
+
+    private void ApplyCurrentTheme()
+    {
+        ElementTheme theme = ResolveCurrentTheme();
+        _lastAppliedTheme = theme;
+        AlbumTheme.SetCurrentTheme(theme);
+        RefreshToolbarTheme();
+    }
+
+    private void RefreshToolbarTheme()
+    {
+        CornerRadius controlRadius = new(AlbumTheme.ControlCornerRadius);
+        Brush inputFill = AlbumTheme.GetBrush(null, AlbumTheme.ControlFill);
+        Brush inputHover = AlbumTheme.GetBrush(null, AlbumTheme.CardBackground);
+        Brush inputStroke = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
+        Brush placeholderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Muted);
+        _searchBox.CornerRadius = controlRadius;
+        _searchBox.Background = inputFill;
+        _searchBox.BorderBrush = inputStroke;
+        _searchBox.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlBackground", inputFill);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlBackgroundPointerOver", inputHover);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlBackgroundFocused", inputHover);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlPlaceholderForeground", placeholderBrush);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlPlaceholderForegroundPointerOver", placeholderBrush);
+        AlbumTheme.SetResourceBrush(_searchBox, "TextControlPlaceholderForegroundFocused", placeholderBrush);
+        UpdateViewToggleStyles();
+        ApplyDropdownButtonStyle(_gameFilterButton);
+        ApplyDropdownButtonStyle(_mediaFilterButton);
+        _gameFilterText.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary);
+        _gameFilterChevron.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary);
+        _mediaFilterText.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary);
+        _mediaFilterChevron.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary);
+        _gameActionsDivider.Background = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
+        _selectionCountText.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary);
+
+        AlbumTheme.StyleSubtleButton(_searchToggleButton);
+        AlbumTheme.StyleSubtleButton(_searchClearButton);
+        AlbumTheme.StyleSubtleButton(_selectButton);
+        AlbumTheme.StyleSubtleButton(_historyButton);
+        AlbumTheme.StyleSubtleButton(_selectAllButton);
+        AlbumTheme.StyleSubtleButton(_doneSelectingButton);
+        AlbumTheme.StyleSubtleButton(_openGameFolderButton);
+        AlbumTheme.StyleSubtleButton(_openGameDetailButton);
+        AlbumTheme.StyleSubtleButton(_batchFavoriteButton);
+        AlbumTheme.StyleSubtleButton(_batchDeleteButton);
+        AlbumTheme.StyleSubtleButton(_batchAssignButton);
+    }
+
+    private void UpdateViewToggleStyles()
+    {
+        ApplyViewModeButtonStyle(_gridViewButton, string.Equals(_activeView, "grid", StringComparison.Ordinal));
+        ApplyViewModeButtonStyle(_gamesViewButton, string.Equals(_activeView, "games", StringComparison.Ordinal));
+    }
+
+    private static void ApplyViewModeButtonStyle(Button button, bool active)
+    {
+        Brush transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        Brush foreground = AlbumTheme.GetBrush(null, active ? AlbumTheme.Primary : AlbumTheme.Secondary);
+        Brush foregroundHover = AlbumTheme.GetBrush(null, AlbumTheme.Primary);
+        Brush background = active
+            ? AlbumTheme.GetBrush(null, AlbumTheme.ControlFill)
+            : transparent;
+        Brush hover = AlbumTheme.GetBrush(null, AlbumTheme.CardBackground);
+        Brush pressed = AlbumTheme.GetBrush(null, AlbumTheme.Layer);
+        Brush border = active ? AlbumTheme.GetBrush(null, AlbumTheme.Stroke) : transparent;
+        SetButtonPalette(
+            button,
+            background,
+            hover,
+            pressed,
+            background,
+            foreground,
+            foregroundHover,
+            foregroundHover,
+            AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+            border,
+            AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            border);
+        button.BorderThickness = new Thickness(1);
+        button.CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius);
+        if (button.Content is FontIcon icon)
+        {
+            icon.Foreground = foreground;
+        }
+    }
+
+    private static void ApplyDropdownButtonStyle(Button button)
+    {
+        Brush background = AlbumTheme.GetBrush(null, AlbumTheme.ControlFill);
+        Brush hover = AlbumTheme.GetBrush(null, AlbumTheme.CardBackground);
+        Brush pressed = AlbumTheme.GetBrush(null, AlbumTheme.Layer);
+        Brush foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary);
+        Brush muted = AlbumTheme.GetBrush(null, AlbumTheme.Muted);
+        Brush border = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
+        SetButtonPalette(
+            button,
+            background,
+            hover,
+            pressed,
+            background,
+            foreground,
+            foreground,
+            foreground,
+            muted,
+            border,
+            border,
+            border,
+            border);
+        button.BorderThickness = new Thickness(1);
+        button.CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius);
+    }
+
+    private static void SetButtonPalette(
+        Button button,
+        Brush background,
+        Brush hoverBackground,
+        Brush pressedBackground,
+        Brush disabledBackground,
+        Brush foreground,
+        Brush hoverForeground,
+        Brush pressedForeground,
+        Brush disabledForeground,
+        Brush border,
+        Brush hoverBorder,
+        Brush pressedBorder,
+        Brush disabledBorder)
+    {
+        button.Background = background;
+        button.Foreground = foreground;
+        button.BorderBrush = border;
+        AlbumTheme.SetResourceBrush(button, "ButtonBackground", background);
+        AlbumTheme.SetResourceBrush(button, "ButtonBackgroundPointerOver", hoverBackground);
+        AlbumTheme.SetResourceBrush(button, "ButtonBackgroundPressed", pressedBackground);
+        AlbumTheme.SetResourceBrush(button, "ButtonBackgroundDisabled", disabledBackground);
+        AlbumTheme.SetResourceBrush(button, "ButtonForeground", foreground);
+        AlbumTheme.SetResourceBrush(button, "ButtonForegroundPointerOver", hoverForeground);
+        AlbumTheme.SetResourceBrush(button, "ButtonForegroundPressed", pressedForeground);
+        AlbumTheme.SetResourceBrush(button, "ButtonForegroundDisabled", disabledForeground);
+        AlbumTheme.SetResourceBrush(button, "ButtonBorderBrush", border);
+        AlbumTheme.SetResourceBrush(button, "ButtonBorderBrushPointerOver", hoverBorder);
+        AlbumTheme.SetResourceBrush(button, "ButtonBorderBrushPressed", pressedBorder);
+        AlbumTheme.SetResourceBrush(button, "ButtonBorderBrushDisabled", disabledBorder);
+    }
+
+    private void OnActualThemeChanged(FrameworkElement sender, object args)
+    {
+        ElementTheme nextTheme = ResolveCurrentTheme();
+        if (nextTheme == _lastAppliedTheme)
+        {
+            return;
+        }
+
+        ApplyCurrentTheme();
+        MarkAllViewsDirty();
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        _lightbox.RefreshTheme();
+        _historyOverlay.RefreshTheme();
+        if (_lightbox.IsOpen || _historyOverlay.IsOpen)
+        {
+            _refreshPending = true;
+            return;
+        }
+
+        RenderActiveView(resetScroll: false);
+    }
+
+    private void OnArchiveIndexChanged()
+    {
+        _cacheValid = false;
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        if (DispatcherQueue is { } queue)
+        {
+            queue.TryEnqueue(ScheduleDebouncedRefresh);
+        }
+        else
+        {
+            Plugin.HostApi?.InvokeOnMainThread(ScheduleDebouncedRefresh);
+        }
+    }
+
+    private async void ScheduleDebouncedRefresh()
+    {
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        CancelRefresh();
+        _refreshCts = new CancellationTokenSource();
+        CancellationToken ct = _refreshCts.Token;
+        try
+        {
+            await Task.Delay(300, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (ct.IsCancellationRequested || !_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        ReloadData();
+        if (_lightbox.IsOpen || _historyOverlay.IsOpen || _dialogOpen || _isBatchBusy)
+        {
+            _refreshPending = true;
+            return;
+        }
+
+        _refreshPending = false;
+        RenderActiveView(resetScroll: false);
+    }
+
+    private void OnLightboxClosed(bool hasMutations)
+    {
+        _header.Visibility = Visibility.Visible;
+        _scrollViewer.Visibility = Visibility.Visible;
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        if (!hasMutations && !_refreshPending)
+        {
+            return;
+        }
+
+        CancelRefresh();
+        _refreshPending = false;
+        ReloadData();
+        RenderActiveView(resetScroll: false);
+    }
+
+    private void OnHistoryOrganizerClosed(bool refreshAlbum)
+    {
+        _header.Visibility = Visibility.Visible;
+        _scrollViewer.Visibility = Visibility.Visible;
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        if (!refreshAlbum && !_refreshPending)
+        {
+            return;
+        }
+
+        CancelRefresh();
+        _refreshPending = false;
+        ReloadData();
+        RenderActiveView(resetScroll: false);
+    }
+
+    private void RefreshAlbum()
+    {
+        if (!_isPageLoaded || _disposed || _isBatchBusy)
+        {
+            return;
+        }
+
+        CancelRefresh();
+        _refreshPending = false;
+        ReloadData();
+        RenderActiveView(resetScroll: false);
+    }
+
+    private void OpenHistoryOrganizer()
+    {
+        if (_lightbox.IsOpen || _dialogOpen || _historyOverlay.IsOpen || _isBatchBusy)
+        {
+            return;
+        }
+
+        _header.Visibility = Visibility.Collapsed;
+        _scrollViewer.Visibility = Visibility.Collapsed;
+        _ = _historyOverlay.OpenAsync();
+    }
+
+    private void ReloadData()
+    {
+        try
+        {
+            _settings = Plugin.Store.LoadSettings();
+        }
+        catch
+        {
+            _settings = new AlbumSettings();
+        }
+
+        try
+        {
+            _records = Plugin.Store.LoadIndex()
+                .Where(static record => record is not null && !string.IsNullOrWhiteSpace(record.RelativePath))
+                .OrderByDescending(static record => record.CapturedAt)
+                .ThenByDescending(static record => record.ArchivedAt)
+                .ToList();
+        }
+        catch
+        {
+            _records = new List<ScreenshotRecord>();
+        }
+
+        try
+        {
+            _games = Plugin.HostApi is { } hostApi
+                ? Plugin.Catalog.Extract(hostApi)
+                : new List<HostGameInfo>();
+        }
+        catch
+        {
+            _games = new List<HostGameInfo>();
+        }
+
+        _gamesByUuid = _games
+            .Where(static game => game is not null && game.Uuid != Guid.Empty)
+            .GroupBy(static game => game.Uuid)
+            .ToDictionary(static group => group.Key, static group => group.First());
+
+        if (_selectedGameKey is not null)
+        {
+            bool hasRecords = _records.Any(record =>
+                !IsUnclassified(record) &&
+                string.Equals(GetGameGroupKey(record), _selectedGameKey, StringComparison.Ordinal));
+            bool hasLiveGame = TryGetSelectedGameUuid(out Guid selectedUuid) &&
+                               _gamesByUuid.ContainsKey(selectedUuid);
+            if (!hasRecords && !hasLiveGame)
+            {
+                _selectedGameKey = null;
+            }
+        }
+
+        if (_selectedRecordIds.Count > 0)
+        {
+            var validIds = new HashSet<string>(_records.Select(static record => record.Id), StringComparer.Ordinal);
+            _selectedRecordIds.RemoveWhere(id => !validIds.Contains(id));
+        }
+
+        _cachedSettings = _settings;
+        _cachedRecords = _records;
+        _cachedGames = _games;
+        _cachedGamesByUuid = _gamesByUuid;
+        _cachedIndexWriteTicks = ReadIndexWriteTicks();
+        _cacheValid = true;
+        MarkAllViewsDirty();
+
+        RefreshFilterLabels();
+        RefreshSelectionToolbar();
+    }
+
+    private static long ReadIndexWriteTicks()
+    {
+        try
+        {
+            string path = Plugin.Store.IndexFilePath;
+            return File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : 0L;
+        }
+        catch
+        {
+            return 0L;
+        }
+    }
+
+    private void RefreshFilterLabels()
+    {
+        int unclassifiedCount = _records.Count(IsUnclassified);
+        _mediaUnclassifiedItem.Text = unclassifiedCount > 0
+            ? $"待归类 ({unclassifiedCount})"
+            : "待归类";
+        UpdateMediaFilterVisuals();
+
+        _gameFilterText.Text = ResolveSelectedGameDisplayName();
+        bool showGameActions = _selectedGameKey is not null &&
+                               !string.Equals(_selectedGameKey, "unclassified", StringComparison.OrdinalIgnoreCase);
+        _gameActionsPanel.Visibility = showGameActions ? Visibility.Visible : Visibility.Collapsed;
+        _openGameFolderButton.IsEnabled = showGameActions && FindSelectedGameRecord() is not null;
+        _openGameDetailButton.IsEnabled = showGameActions && ResolveSelectedHostGame() is not null;
+        _headerLeft.InvalidateMeasure();
+    }
+
+    private void RefreshSelectionToolbar()
+    {
+        Visibility normalVisibility = _multiSelectMode ? Visibility.Collapsed : Visibility.Visible;
+        Visibility selectionVisibility = _multiSelectMode ? Visibility.Visible : Visibility.Collapsed;
+
+        _searchToggleButton.Visibility = !_multiSelectMode && !_searchExpanded
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        _searchHost.Visibility = !_multiSelectMode && _searchExpanded
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        _selectButton.Visibility = normalVisibility;
+        _historyButton.Visibility = normalVisibility;
+        _selectionCountHost.Visibility = selectionVisibility;
+        _selectAllButton.Visibility = selectionVisibility;
+        _batchAssignButton.Visibility = selectionVisibility;
+        _batchFavoriteButton.Visibility = selectionVisibility;
+        _batchDeleteButton.Visibility = selectionVisibility;
+        _doneSelectingButton.Visibility = selectionVisibility;
+
+        int selectedCount = _selectedRecordIds.Count;
+        bool allVisibleSelected = _visibleGridRecords.Count > 0 &&
+                                  _visibleGridRecords.All(record => _selectedRecordIds.Contains(record.Id));
+        bool hasVisibleGrid = string.Equals(_activeView, "grid", StringComparison.Ordinal) &&
+                              _visibleGridRecords.Count > 0;
+        _gridViewButton.IsEnabled = !_isBatchBusy;
+        _gamesViewButton.IsEnabled = !_isBatchBusy;
+        _gameFilterButton.IsEnabled = !_isBatchBusy;
+        _mediaFilterButton.IsEnabled = !_isBatchBusy;
+        _searchToggleButton.IsEnabled = !_isBatchBusy;
+        _searchBox.IsEnabled = !_isBatchBusy;
+        _searchClearButton.IsEnabled = !_isBatchBusy;
+        _selectionCountText.Text = _isBatchBusy ? "正在处理…" : $"已选 {selectedCount} 张";
+        _selectButton.IsEnabled = !_isBatchBusy && hasVisibleGrid;
+        _historyButton.IsEnabled = !_isBatchBusy;
+        _selectAllButton.Content = AlbumTheme.ButtonContent(allVisibleSelected ? "取消全选" : "全选");
+        _selectAllButton.IsEnabled = !_isBatchBusy && _visibleGridRecords.Count > 0;
+        _batchAssignButton.IsEnabled = !_isBatchBusy && selectedCount > 0;
+        _batchFavoriteButton.IsEnabled = !_isBatchBusy && selectedCount > 0;
+        _batchDeleteButton.IsEnabled = !_isBatchBusy && selectedCount > 0;
+        _doneSelectingButton.IsEnabled = !_isBatchBusy;
+    }
+
+    private void ExpandSearch(bool animate = true)
+    {
+        ExpandSearch(animate, focusSearch: true);
+    }
+
+    private void ExpandSearch(bool animate, bool focusSearch)
+    {
+        _searchStoryboard?.Stop();
+        _searchStoryboard = null;
+        _searchExpanded = true;
+        _searchToggleButton.Visibility = Visibility.Collapsed;
+        _searchHost.Visibility = Visibility.Visible;
+        _searchClearButton.Visibility = string.IsNullOrEmpty(_searchBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        if (animate)
+        {
+            _searchHost.Width = 76;
+            _searchHost.Opacity = 0.6;
+
+            var widthAnimation = new DoubleAnimation
+            {
+                From = 76,
+                To = 220,
+                Duration = new Duration(TimeSpan.FromMilliseconds(190)),
+                EnableDependentAnimation = true,
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(widthAnimation, _searchHost);
+            Storyboard.SetTargetProperty(widthAnimation, nameof(FrameworkElement.Width));
+
+            var opacityAnimation = new DoubleAnimation
+            {
+                From = 0.6,
+                To = 1.0,
+                Duration = new Duration(TimeSpan.FromMilliseconds(140)),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(opacityAnimation, _searchHost);
+            Storyboard.SetTargetProperty(opacityAnimation, nameof(UIElement.Opacity));
+
+            var storyboard = new Storyboard();
+            storyboard.Children.Add(widthAnimation);
+            storyboard.Children.Add(opacityAnimation);
+            _searchStoryboard = storyboard;
+            storyboard.Completed += (_, _) =>
+            {
+                if (ReferenceEquals(_searchStoryboard, storyboard))
+                {
+                    _searchStoryboard = null;
+                }
+            };
+            storyboard.Begin();
+        }
+        else
+        {
+            _searchHost.Width = 220;
+            _searchHost.Opacity = 1;
+        }
+
+        if (focusSearch)
+        {
+            _searchBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void CollapseSearch(bool clearText, bool animate = true)
+    {
+        _searchStoryboard?.Stop();
+        _searchStoryboard = null;
+
+        if (clearText && !string.IsNullOrEmpty(_searchBox.Text))
+        {
+            _searchBox.Text = string.Empty;
+        }
+
+        _searchExpanded = false;
+        if (!animate)
+        {
+            _searchHost.Visibility = Visibility.Collapsed;
+            _searchHost.Width = 0;
+            _searchHost.Opacity = 0;
+            if (!_multiSelectMode)
+            {
+                _searchToggleButton.Visibility = Visibility.Visible;
+            }
+            return;
+        }
+
+        double startWidth = _searchHost.ActualWidth > 0 ? _searchHost.ActualWidth : 220;
+        double startOpacity = _searchHost.Opacity;
+        var widthAnimation = new DoubleAnimation
+        {
+            From = startWidth,
+            To = 76,
+            Duration = new Duration(TimeSpan.FromMilliseconds(150)),
+            EnableDependentAnimation = true,
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        Storyboard.SetTarget(widthAnimation, _searchHost);
+        Storyboard.SetTargetProperty(widthAnimation, nameof(FrameworkElement.Width));
+
+        var opacityAnimation = new DoubleAnimation
+        {
+            From = startOpacity,
+            To = 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(120)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        Storyboard.SetTarget(opacityAnimation, _searchHost);
+        Storyboard.SetTargetProperty(opacityAnimation, nameof(UIElement.Opacity));
+
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(widthAnimation);
+        storyboard.Children.Add(opacityAnimation);
+        _searchStoryboard = storyboard;
+        storyboard.Completed += (_, _) =>
+        {
+            if (!ReferenceEquals(_searchStoryboard, storyboard))
+            {
+                return;
+            }
+
+            _searchStoryboard = null;
+            if (_searchExpanded)
+            {
+                return;
+            }
+
+            _searchHost.Visibility = Visibility.Collapsed;
+            _searchHost.Width = 0;
+            _searchHost.Opacity = 0;
+            if (!_multiSelectMode)
+            {
+                _searchToggleButton.Visibility = Visibility.Visible;
+            }
+        };
+        storyboard.Begin();
+    }
+
+    private void OnMediaFilterItemClick(object sender, RoutedEventArgs args)
+    {
+        if (_updatingToolbar || sender is not ToggleMenuFlyoutItem { Tag: string rawFilter })
+        {
+            return;
+        }
+
+        string filter = NormalizeMediaFilter(rawFilter);
+        if (string.Equals(_mediaFilter, filter, StringComparison.Ordinal))
+        {
+            UpdateMediaFilterVisuals();
+            return;
+        }
+
+        _mediaFilter = filter;
+        MarkAllViewsDirty();
+        if (string.Equals(filter, "unclassified", StringComparison.Ordinal))
+        {
+            SetSelectedGameKey(null);
+        }
+
+        _selectedRecordIds.Clear();
+        UpdateTileSelectionVisuals();
+        RefreshFilterLabels();
+        RenderActiveView(resetScroll: true);
+    }
+
+    private void OnSearchTextChanged(object sender, TextChangedEventArgs args)
+    {
+        _searchClearButton.Visibility = string.IsNullOrEmpty(_searchBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (_suppressSearchChange)
+        {
+            return;
+        }
+
+        string nextSearchText = _searchBox.Text ?? string.Empty;
+        if (!string.Equals(_searchText, nextSearchText, StringComparison.Ordinal))
+        {
+            _searchText = nextSearchText;
+            MarkAllViewsDirty();
+        }
+
+        if (_selectedRecordIds.Count > 0)
+        {
+            _selectedRecordIds.Clear();
+            UpdateTileSelectionVisuals();
+            RefreshSelectionToolbar();
+        }
+
+        ScheduleSearchRender();
+    }
+
+    private async void ScheduleSearchRender()
+    {
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        CancelSearch();
+        _searchCts = new CancellationTokenSource();
+        CancellationToken ct = _searchCts.Token;
+        try
+        {
+            await Task.Delay(160, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (ct.IsCancellationRequested || !_isPageLoaded || _disposed ||
+            _lightbox.IsOpen || _historyOverlay.IsOpen)
+        {
+            return;
+        }
+
+        RenderActiveView(resetScroll: false);
+    }
+
+    private List<GameFilterOption> BuildGameFilterOptions()
+    {
+        return _records
+            .Where(static record => !IsUnclassified(record))
+            .GroupBy(GetGameGroupKey)
+            .Select(group =>
+            {
+                List<ScreenshotRecord> records = group.ToList();
+                ScreenshotRecord latest = records
+                    .OrderByDescending(static record => record.CapturedAt)
+                    .ThenByDescending(static record => record.ArchivedAt)
+                    .First();
+                HostGameInfo? hostGame = ResolveGameInfo(latest);
+                return new GameFilterOption(
+                    group.Key,
+                    ResolveGameName(latest),
+                    records.Count,
+                    latest.CapturedAt,
+                    hostGame);
+            })
+            .OrderByDescending(static option => option.HostGame?.LastPlayedAt ?? DateTimeOffset.MinValue)
+            .ThenByDescending(static option => option.LatestCapturedAt)
+            .ThenBy(static option => option.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(static option => option.Key, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private void ApplyGameFilterSelection(string? gameKey)
+    {
+        if (_isBatchBusy)
+        {
+            return;
+        }
+
+        bool specificGame = !string.IsNullOrWhiteSpace(gameKey) &&
+                            !string.Equals(gameKey, "unclassified", StringComparison.OrdinalIgnoreCase);
+        SetSelectedGameKey(specificGame ? gameKey : null);
+        SavePersistedUiState();
+        if (specificGame && string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+        {
+            SetMediaFilterSilently("all");
+        }
+
+        _selectedRecordIds.Clear();
+        RefreshFilterLabels();
+        if (specificGame)
+        {
+            if (string.Equals(_activeView, "grid", StringComparison.Ordinal))
+            {
+                RenderActiveView(resetScroll: true);
+            }
+            else
+            {
+                SwitchToView("grid");
+            }
+        }
+        else if (string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            RenderActiveView(resetScroll: true);
+        }
+        else
+        {
+            RenderActiveView(resetScroll: false);
+        }
+    }
+
+    private async Task OpenGameFilterSearchPickerAsync(IReadOnlyList<GameFilterOption> gameOptions)
+    {
+        if (_isBatchBusy)
+        {
+            return;
+        }
+
+        List<HostGameInfo> games = BuildFilterPickerGames(gameOptions);
+        if (games.Count == 0)
+        {
+            return;
+        }
+
+        Guid? selectedUuid = TryGetSelectedGameUuid(out Guid currentUuid) ? currentUuid : null;
+        GamePickResult? picked = await GamePickerDialog.ShowAsync(
+            "筛选游戏",
+            games,
+            selectedUuid,
+            allowUnclassified: false,
+            ShowDialogGuardedAsync,
+            allowAllGames: true);
+        if (picked is null || !_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        bool specificGame = !picked.IsAllGames &&
+                            !picked.IsUnclassified &&
+                            picked.Uuid is { } pickedUuid &&
+                            pickedUuid != Guid.Empty;
+        ApplyGameFilterSelection(specificGame
+            ? "uuid:" + picked.Uuid!.Value.ToString("D")
+            : null);
+    }
+
+    private static List<HostGameInfo> BuildFilterPickerGames(IReadOnlyList<GameFilterOption> gameOptions)
+    {
+        var games = new List<HostGameInfo>();
+        foreach (GameFilterOption option in gameOptions)
+        {
+            if (option.HostGame is not null)
+            {
+                games.Add(option.HostGame);
+                continue;
+            }
+
+            if (TryParseGameKeyUuid(option.Key, out Guid uuid))
+            {
+                games.Add(new HostGameInfo
+                {
+                    Uuid = uuid,
+                    DisplayName = option.DisplayName
+                });
+            }
+        }
+
+        return games;
+    }
+
+    private static bool TryParseGameKeyUuid(string? gameKey, out Guid uuid)
+    {
+        const string prefix = "uuid:";
+        if (gameKey is not null &&
+            gameKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(gameKey[prefix.Length..], out uuid) &&
+            uuid != Guid.Empty)
+        {
+            return true;
+        }
+
+        uuid = Guid.Empty;
+        return false;
+    }
+
+    private void SwitchToView(string view)
+    {
+        if (string.Equals(_activeView, view, StringComparison.Ordinal))
+        {
+            UpdateViewToggleStyles();
+            return;
+        }
+
+        if (_multiSelectMode)
+        {
+            ExitSelectionMode(refreshToolbar: false);
+        }
+
+        SaveViewScrollOffset(_activeView, _scrollViewer.VerticalOffset);
+        if (string.Equals(view, "games", StringComparison.Ordinal))
+        {
+            _selectedRecordIds.Clear();
+            if (_selectedGameKey is not null)
+            {
+                SetSelectedGameKey(null);
+            }
+
+            RefreshFilterLabels();
+        }
+
+        _activeView = view;
+        ApplyActiveViewHostVisibility();
+        UpdateViewToggleStyles();
+        long version = ++_renderVersion;
+        StackPanel targetHost = GetViewHost(view);
+        bool canReuseCachedView = !IsViewDirty(view) && targetHost.Children.Count > 0;
+        double targetOffset = canReuseCachedView ? GetViewScrollOffset(view) : 0;
+        SavePersistedUiState(targetOffset);
+        if (canReuseCachedView)
+        {
+            RestoreViewScrollOffset(view, targetOffset, version);
+            UpdateViewStateAfterRender(view);
+            return;
+        }
+
+        RebuildView(view, resetScroll: true, 0, version);
+    }
+
+    private void EnterSelectionMode()
+    {
+        if (_multiSelectMode ||
+            _isBatchBusy ||
+            !string.Equals(_activeView, "grid", StringComparison.Ordinal) ||
+            _visibleGridRecords.Count == 0)
+        {
+            return;
+        }
+
+        _multiSelectMode = true;
+        _selectedRecordIds.Clear();
+        UpdateTileSelectionVisuals();
+        RefreshSelectionToolbar();
+    }
+
+    private void ExitSelectionMode(bool refreshToolbar = true)
+    {
+        if (!_multiSelectMode)
+        {
+            return;
+        }
+
+        _multiSelectMode = false;
+        _selectedRecordIds.Clear();
+        UpdateTileSelectionVisuals();
+        if (refreshToolbar)
+        {
+            RefreshSelectionToolbar();
+        }
+    }
+
+    private void ToggleSelectAllVisible()
+    {
+        if (!_multiSelectMode || _isBatchBusy)
+        {
+            return;
+        }
+
+        bool allVisibleSelected = _visibleGridRecords.Count > 0 &&
+                                  _visibleGridRecords.All(record => _selectedRecordIds.Contains(record.Id));
+        if (allVisibleSelected)
+        {
+            _selectedRecordIds.Clear();
+        }
+        else
+        {
+            foreach (ScreenshotRecord record in _visibleGridRecords)
+            {
+                _selectedRecordIds.Add(record.Id);
+            }
+        }
+
+        UpdateTileSelectionVisuals();
+        RefreshSelectionToolbar();
+    }
+
+    private List<ScreenshotRecord> GetSelectedVisibleRecords()
+    {
+        if (!_multiSelectMode || _selectedRecordIds.Count == 0)
+        {
+            return new List<ScreenshotRecord>();
+        }
+
+        return _visibleGridRecords
+            .Where(record => _selectedRecordIds.Contains(record.Id))
+            .ToList();
+    }
+
+    private async Task BatchReassignAsync()
+    {
+        if (_isBatchBusy || _selectedRecordIds.Count == 0 || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        List<ScreenshotRecord> selected = GetSelectedVisibleRecords();
+        if (selected.Count == 0)
+        {
+            RefreshSelectionToolbar();
+            return;
+        }
+
+        List<HostGameInfo> games = Plugin.HostApi is { } hostApi
+            ? Plugin.Catalog.Extract(hostApi)
+            : _games.ToList();
+        GamePickResult? picked = await GamePickerDialog.ShowAsync(
+            "批量归属到游戏",
+            games,
+            null,
+            allowUnclassified: true,
+            ShowDialogGuardedAsync,
+            allowAllGames: false);
+        if (picked is null || !_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        int succeeded = 0;
+        int failed = 0;
+        string? firstError = null;
+        foreach (ScreenshotRecord record in selected)
+        {
+            try
+            {
+                (bool ok, string? error) = await archive.ReassignRecordAsync(
+                    record.Id,
+                    picked.SelectedGame,
+                    _settings);
+                if (!ok)
+                {
+                    failed++;
+                    firstError ??= error ?? "操作失败";
+                    continue;
+                }
+
+                string? oldPath = TryGetFullPath(record);
+                if (!string.IsNullOrWhiteSpace(oldPath))
+                {
+                    ThumbnailLoader.InvalidatePath(oldPath);
+                }
+
+                ScreenshotRecord? updated = Plugin.Store.LoadIndex()
+                    .FirstOrDefault(candidate => string.Equals(candidate.Id, record.Id, StringComparison.Ordinal));
+                if (updated is not null)
+                {
+                    string? newPath = TryGetFullPath(updated);
+                    if (!string.IsNullOrWhiteSpace(newPath))
+                    {
+                        ThumbnailLoader.InvalidatePath(newPath);
+                    }
+                }
+
+                succeeded++;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                firstError ??= ex.Message;
+            }
+        }
+
+        if (failed == 0)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Success, $"批量归属完成：{succeeded} 张 → {picked.DisplayName}");
+        }
+        else
+        {
+            Plugin.SafeLog(
+                InfoBarSeverity.Warning,
+                $"批量归属完成：成功 {succeeded} 张，失败 {failed} 张（{firstError ?? "操作失败"}）");
+        }
+
+        _isBatchBusy = false;
+        _multiSelectMode = false;
+        _selectedRecordIds.Clear();
+        CancelRefresh();
+        _refreshPending = false;
+        if (_isPageLoaded && !_disposed)
+        {
+            ReloadData();
+            RenderActiveView(resetScroll: false);
+        }
+    }
+
+    private async Task BatchToggleFavoriteAsync()
+    {
+        if (_isBatchBusy || _selectedRecordIds.Count == 0 || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        List<ScreenshotRecord> selected = GetSelectedVisibleRecords();
+        if (selected.Count == 0)
+        {
+            RefreshSelectionToolbar();
+            return;
+        }
+
+        bool targetFavorite = !selected.All(static record => record.IsFavorite);
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        int succeeded = 0;
+        int failed = 0;
+        string? firstError = null;
+        foreach (ScreenshotRecord record in selected)
+        {
+            try
+            {
+                (bool ok, string? error) = await archive.SetFavoriteAsync(record.Id, targetFavorite);
+                if (!ok)
+                {
+                    failed++;
+                    firstError ??= error ?? "操作失败";
+                    continue;
+                }
+
+                record.IsFavorite = targetFavorite;
+                succeeded++;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                firstError ??= ex.Message;
+            }
+        }
+
+        string favoriteAction = targetFavorite ? "收藏" : "取消收藏";
+        if (failed == 0)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Success, $"已{favoriteAction} {succeeded} 张截图");
+        }
+        else
+        {
+            Plugin.SafeLog(
+                InfoBarSeverity.Warning,
+                $"批量{favoriteAction}完成：成功 {succeeded} 张，失败 {failed} 张（{firstError ?? "操作失败"}）");
+        }
+
+        _isBatchBusy = false;
+        _multiSelectMode = false;
+        _selectedRecordIds.Clear();
+        CancelRefresh();
+        _refreshPending = false;
+        if (_isPageLoaded && !_disposed)
+        {
+            ReloadData();
+            RenderActiveView(resetScroll: false);
+        }
+    }
+
+    private async Task BatchDeleteAsync()
+    {
+        if (_isBatchBusy || _selectedRecordIds.Count == 0 || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        List<ScreenshotRecord> selected = GetSelectedVisibleRecords();
+        if (selected.Count == 0)
+        {
+            RefreshSelectionToolbar();
+            return;
+        }
+
+        var deleteFileCheck = new CheckBox
+        {
+            Content = "同时删除磁盘上的图片文件",
+            IsChecked = true,
+            MinWidth = 0
+        };
+        var dialogContent = new StackPanel { Spacing = 10 };
+        dialogContent.Children.Add(new TextBlock
+        {
+            Text = $"确定删除已选的 {selected.Count} 张截图吗？此操作无法撤销。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        dialogContent.Children.Add(deleteFileCheck);
+        var dialog = new ContentDialog
+        {
+            Title = "删除已选截图",
+            Content = dialogContent,
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+        ContentDialogResult result = await ShowDialogGuardedAsync(dialog);
+        if (result != ContentDialogResult.Primary || !_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        bool deletePhysicalFile = deleteFileCheck.IsChecked == true;
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        int succeeded = 0;
+        int failed = 0;
+        string? firstError = null;
+        foreach (ScreenshotRecord record in selected)
+        {
+            try
+            {
+                (bool ok, string? error) = await archive.DeleteRecordAsync(
+                    record.Id,
+                    deletePhysicalFile,
+                    _settings);
+                if (!ok)
+                {
+                    failed++;
+                    firstError ??= error ?? "操作失败";
+                    continue;
+                }
+
+                string? oldPath = TryGetFullPath(record);
+                if (!string.IsNullOrWhiteSpace(oldPath))
+                {
+                    ThumbnailLoader.InvalidatePath(oldPath);
+                }
+
+                succeeded++;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                firstError ??= ex.Message;
+            }
+        }
+
+        if (failed == 0)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Success, $"已删除 {succeeded} 张截图");
+        }
+        else
+        {
+            Plugin.SafeLog(
+                InfoBarSeverity.Warning,
+                $"批量删除完成：成功 {succeeded} 张，失败 {failed} 张（{firstError ?? "操作失败"}）");
+        }
+
+        _isBatchBusy = false;
+        _multiSelectMode = false;
+        _selectedRecordIds.Clear();
+        CancelRefresh();
+        _refreshPending = false;
+        if (_isPageLoaded && !_disposed)
+        {
+            ReloadData();
+            RenderActiveView(resetScroll: false);
+        }
+    }
+
+    private void RenderActiveView(bool resetScroll, double? scrollOffsetOverride = null)
+    {
+        if (!_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        string view = string.Equals(_activeView, "games", StringComparison.Ordinal) ? "games" : "grid";
+        _activeView = view;
+        ApplyActiveViewHostVisibility();
+        long version = ++_renderVersion;
+        double offset = resetScroll ? 0 : scrollOffsetOverride ?? _scrollViewer.VerticalOffset;
+        SaveViewScrollOffset(view, offset);
+        StackPanel host = GetViewHost(view);
+        if (IsViewDirty(view) || host.Children.Count == 0)
+        {
+            RebuildView(view, resetScroll, offset, version);
+            return;
+        }
+
+        if (resetScroll || scrollOffsetOverride.HasValue)
+        {
+            RestoreViewScrollOffset(view, offset, version);
+        }
+
+        UpdateViewStateAfterRender(view);
+    }
+
+    private void RebuildView(string view, bool resetScroll, double offset, long version)
+    {
+        ApplyActiveViewHostVisibility();
+        if (string.Equals(view, "games", StringComparison.Ordinal))
+        {
+            ResetGamesViewLoads();
+            RenderGamesOverview();
+        }
+        else
+        {
+            ResetGridViewLoads();
+            RenderGrid();
+        }
+
+        SetViewDirty(view, false);
+        RestoreViewScrollOffset(view, resetScroll ? 0 : offset, version);
+        UpdateViewStateAfterRender(view);
+    }
+
+    private void UpdateViewStateAfterRender(string view)
+    {
+        if (_multiSelectMode && string.Equals(view, "grid", StringComparison.Ordinal))
+        {
+            PruneSelectionToVisibleGrid();
+            UpdateTileSelectionVisuals();
+        }
+        else
+        {
+            bool hadSelection = _selectedRecordIds.Count > 0;
+            _selectedRecordIds.Clear();
+            if (hadSelection)
+            {
+                UpdateTileSelectionVisuals();
+            }
+        }
+
+        RefreshFilterLabels();
+        RefreshSelectionToolbar();
+        GetLazyLoader(view).Kick();
+    }
+
+    private void MarkAllViewsDirty()
+    {
+        _gridDirty = true;
+        _gamesDirty = true;
+    }
+
+    private void SetSelectedGameKey(string? gameKey)
+    {
+        if (string.Equals(_selectedGameKey, gameKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _selectedGameKey = gameKey;
+        _gridDirty = true;
+    }
+
+    private void ApplyActiveViewHostVisibility()
+    {
+        bool gamesActive = string.Equals(_activeView, "games", StringComparison.Ordinal);
+        _gridViewHost.Visibility = gamesActive ? Visibility.Collapsed : Visibility.Visible;
+        _gamesViewHost.Visibility = gamesActive ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private StackPanel GetViewHost(string view) =>
+        string.Equals(view, "games", StringComparison.Ordinal) ? _gamesViewHost : _gridViewHost;
+
+    private ViewportLazyLoader GetLazyLoader(string view) =>
+        string.Equals(view, "games", StringComparison.Ordinal) ? _gamesLazyLoader : _gridLazyLoader;
+
+    private bool IsViewDirty(string view) =>
+        string.Equals(view, "games", StringComparison.Ordinal) ? _gamesDirty : _gridDirty;
+
+    private void SetViewDirty(string view, bool dirty)
+    {
+        if (string.Equals(view, "games", StringComparison.Ordinal))
+        {
+            _gamesDirty = dirty;
+        }
+        else
+        {
+            _gridDirty = dirty;
+        }
+    }
+
+    private double GetViewScrollOffset(string view) =>
+        string.Equals(view, "games", StringComparison.Ordinal) ? _gamesScrollOffset : _gridScrollOffset;
+
+    private void SaveViewScrollOffset(string view, double offset)
+    {
+        if (double.IsNaN(offset) || offset < 0)
+        {
+            return;
+        }
+
+        if (string.Equals(view, "games", StringComparison.Ordinal))
+        {
+            _gamesScrollOffset = offset;
+        }
+        else
+        {
+            _gridScrollOffset = offset;
+        }
+    }
+
+    private void RestoreViewScrollOffset(string view, double offset, long version)
+    {
+        double targetOffset = double.IsNaN(offset) || offset < 0 ? 0 : offset;
+        SaveViewScrollOffset(view, targetOffset);
+        if (targetOffset <= 0)
+        {
+            _scrollViewer.ChangeView(null, 0, null, true);
+            return;
+        }
+
+        DispatcherQueue? dispatcher = DispatcherQueue;
+        if (dispatcher is null)
+        {
+            _scrollViewer.ChangeView(null, targetOffset, null, true);
+            return;
+        }
+
+        dispatcher.TryEnqueue(() =>
+        {
+            if (_isPageLoaded &&
+                !_disposed &&
+                version == _renderVersion &&
+                string.Equals(_activeView, view, StringComparison.Ordinal))
+            {
+                _scrollViewer.ChangeView(null, targetOffset, null, true);
+            }
+        });
+    }
+
+    private bool HasActiveViewContent() => GetViewHost(_activeView).Children.Count > 0;
+
+    private List<ScreenshotRecord> GetFilteredRecords(bool applyGameFilter)
+    {
+        IEnumerable<ScreenshotRecord> scoped = _records;
+        if (string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal))
+        {
+            scoped = scoped.Where(static record => record.IsFavorite);
+        }
+        else if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+        {
+            scoped = scoped.Where(IsUnclassified);
+        }
+
+        if (applyGameFilter && _selectedGameKey is not null)
+        {
+            string selectedKey = _selectedGameKey;
+            scoped = scoped.Where(record =>
+                !IsUnclassified(record) &&
+                string.Equals(GetGameGroupKey(record), selectedKey, StringComparison.Ordinal));
+        }
+
+        return scoped.Where(MatchesSearch).ToList();
+    }
+
+    private void RenderGrid()
+    {
+        const int initialTileCount = 18;
+        const int tileBatchSize = 24;
+
+        _gridViewHost.Children.Clear();
+        _tileRefs.Clear();
+        _visibleGridRecords.Clear();
+        long gridBuildVersion = ++_gridRenderVersion;
+
+        if (_records.Count == 0)
+        {
+            _gridViewHost.Children.Add(BuildEmptyAlbumState());
+            return;
+        }
+
+        List<ScreenshotRecord> visible = GetFilteredRecords(applyGameFilter: true);
+        _visibleGridRecords = visible;
+        if (visible.Count == 0)
+        {
+            _gridViewHost.Children.Add(string.IsNullOrWhiteSpace(_searchText)
+                ? BuildFilteredEmptyState()
+                : BuildSearchEmptyState());
+            return;
+        }
+
+        var grid = new ResponsiveGridPanel
+        {
+            MinColumns = 3,
+            MaxColumns = 5,
+            MinItemWidth = 260,
+            ColumnSpacing = 12,
+            RowSpacing = 12,
+            ItemAspectRatio = 16d / 9d
+        };
+
+        int nextIndex = Math.Min(initialTileCount, visible.Count);
+        for (int index = 0; index < nextIndex; index++)
+        {
+            grid.Children.Add(BuildScreenshotTile(visible, index));
+        }
+
+        _gridViewHost.Children.Add(grid);
+        if (nextIndex >= visible.Count)
+        {
+            return;
+        }
+
+        _gridDirty = false;
+        void AppendGridBatch()
+        {
+            if (_disposed || gridBuildVersion != _gridRenderVersion || _gridDirty)
+            {
+                return;
+            }
+
+            int endIndex = Math.Min(nextIndex + tileBatchSize, visible.Count);
+            for (; nextIndex < endIndex; nextIndex++)
+            {
+                grid.Children.Add(BuildScreenshotTile(visible, nextIndex));
+            }
+
+            _gridLazyLoader.Kick();
+            if (nextIndex < visible.Count)
+            {
+                ScheduleGridBatch();
+            }
+        }
+
+        void ScheduleGridBatch()
+        {
+            DispatcherQueue? dispatcher = DispatcherQueue;
+            if (dispatcher is null || !dispatcher.TryEnqueue(DispatcherQueuePriority.Low, AppendGridBatch))
+            {
+                AppendGridBatch();
+            }
+        }
+
+        ScheduleGridBatch();
+    }
+
+    private void RenderGamesOverview()
+    {
+        const int initialGameCount = 12;
+        const int gameBatchSize = 12;
+
+        _gamesViewHost.Children.Clear();
+        long gamesBuildVersion = ++_gamesRenderVersion;
+        if (_records.Count == 0)
+        {
+            _gamesViewHost.Children.Add(BuildEmptyAlbumState());
+            return;
+        }
+
+        List<ScreenshotRecord> scoped = GetFilteredRecords(applyGameFilter: false);
+        List<IGrouping<string, ScreenshotRecord>> groups = scoped
+            .Where(static record => !IsUnclassified(record))
+            .GroupBy(GetGameGroupKey)
+            .OrderByDescending(static group => group.Max(record => record.CapturedAt))
+            .ToList();
+        if (groups.Count == 0)
+        {
+            if (!string.IsNullOrWhiteSpace(_searchText))
+            {
+                _gamesViewHost.Children.Add(BuildSearchEmptyState());
+            }
+            else if (string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal))
+            {
+                _gamesViewHost.Children.Add(BuildEmptyState(
+                    "\uE734",
+                    "还没有收藏的截图",
+                    "在灯箱中点击“收藏”，值得回味的画面就会出现在这里。",
+                    new EmptyAction("查看全部截图", null, true, ResetFiltersAndShowAll)));
+            }
+            else if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+            {
+                _gamesViewHost.Children.Add(BuildEmptyState(
+                    "\uE7FC",
+                    "待归类截图不属于游戏分组",
+                    "切换到截图网格可按时间查看并批量整理待归类截图。",
+                    new EmptyAction("查看待归类截图", null, true, ShowUnclassifiedGrid)));
+            }
+            else
+            {
+                int unclassifiedCount = _records.Count(IsUnclassified);
+                _gamesViewHost.Children.Add(BuildEmptyState(
+                    "\uE7FC",
+                    "还没有已归属游戏的截图",
+                    unclassifiedCount > 0
+                        ? $"当前有 {unclassifiedCount} 张截图等待归类，可在截图网格中筛选“待归类”并批量归属。"
+                        : "扫描并整理截图后，已归属游戏的截图会按作品显示在这里。",
+                    new EmptyAction("查看待归类截图", null, true, ShowUnclassifiedGrid),
+                    new EmptyAction("截图整理", "\uE81C", false, OpenHistoryOrganizer)));
+            }
+
+            return;
+        }
+
+        var grid = new ResponsiveGridPanel
+        {
+            MinColumns = 2,
+            MaxColumns = 6,
+            MinItemWidth = 150,
+            ColumnSpacing = 14,
+            RowSpacing = 16
+        };
+        int nextIndex = Math.Min(initialGameCount, groups.Count);
+        for (int index = 0; index < nextIndex; index++)
+        {
+            grid.Children.Add(BuildGameCard(groups[index]));
+        }
+
+        _gamesViewHost.Children.Add(grid);
+        if (nextIndex >= groups.Count)
+        {
+            return;
+        }
+
+        void AppendGameBatch()
+        {
+            if (_disposed || gamesBuildVersion != _gamesRenderVersion)
+            {
+                return;
+            }
+
+            int endIndex = Math.Min(nextIndex + gameBatchSize, groups.Count);
+            for (; nextIndex < endIndex; nextIndex++)
+            {
+                grid.Children.Add(BuildGameCard(groups[nextIndex]));
+            }
+
+            _gamesLazyLoader.Kick();
+            if (nextIndex < groups.Count)
+            {
+                ScheduleGameBatch();
+            }
+        }
+
+        void ScheduleGameBatch()
+        {
+            DispatcherQueue? dispatcher = DispatcherQueue;
+            if (dispatcher is null || !dispatcher.TryEnqueue(DispatcherQueuePriority.Low, AppendGameBatch))
+            {
+                AppendGameBatch();
+            }
+        }
+
+        ScheduleGameBatch();
+    }
+
+    private FrameworkElement BuildScreenshotTile(IReadOnlyList<ScreenshotRecord> contextRecords, int index)
+    {
+        ScreenshotRecord record = contextRecords[index];
+        bool selected = _multiSelectMode && _selectedRecordIds.Contains(record.Id);
+        HostGameInfo? game = ResolveGameInfo(record);
+        string? hoverCoverPath = game?.CoverImagePath;
+
+        var placeholder = new FontIcon
+        {
+            Glyph = "\uE7FC",
+            FontSize = 22,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var image = new Image
+        {
+            Stretch = Stretch.UniformToFill,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Visibility = Visibility.Visible
+        };
+
+        var layers = new Grid
+        {
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius)
+        };
+        layers.Children.Add(placeholder);
+        layers.Children.Add(image);
+
+        if (record.IsFavorite)
+        {
+            layers.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(170, 10, 12, 16)),
+                CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+                Padding = new Thickness(5, 3, 5, 3),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 6, 6, 0),
+                IsHitTestVisible = false,
+                Child = new FontIcon
+                {
+                    Glyph = "\uE735",
+                    FontSize = 12,
+                    Foreground = GoldBrush
+                }
+            });
+        }
+
+        var coverPlaceholder = new FontIcon
+        {
+            Glyph = "\uE7FC",
+            FontSize = 10,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var coverImage = new Image
+        {
+            Width = 20,
+            Height = 20,
+            Stretch = Stretch.UniformToFill,
+            Visibility = Visibility.Visible
+        };
+        var coverHost = new Grid
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface)
+        };
+        coverHost.Children.Add(coverPlaceholder);
+        coverHost.Children.Add(coverImage);
+        var coverBorder = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            BorderThickness = new Thickness(1),
+            Child = coverHost,
+            IsHitTestVisible = false
+        };
+
+        var hoverName = new TextBlock
+        {
+            Text = ResolveGameName(record),
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var hoverTopRow = new Grid { ColumnSpacing = 6 };
+        hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(coverBorder, 0);
+        Grid.SetColumn(hoverName, 1);
+        hoverTopRow.Children.Add(coverBorder);
+        hoverTopRow.Children.Add(hoverName);
+
+        var hoverStack = new StackPanel { Spacing = 2 };
+        hoverStack.Children.Add(hoverTopRow);
+        hoverStack.Children.Add(new TextBlock
+        {
+            Text = "截图",
+            FontSize = 11,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
+            TextWrapping = TextWrapping.NoWrap
+        });
+        hoverStack.Children.Add(new TextBlock
+        {
+            Text = AlbumTheme.FormatRelativeTime(record.CapturedAt),
+            FontSize = 11,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
+            TextWrapping = TextWrapping.NoWrap
+        });
+
+        bool lightTheme = AlbumTheme.CurrentTheme == ElementTheme.Light;
+        Color hoverBackdrop = lightTheme
+            ? Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)
+            : Color.FromArgb(0xE4, 0x1C, 0x21, 0x2B);
+        Color hoverBorderColor = lightTheme
+            ? Color.FromArgb(0x1A, 0x00, 0x00, 0x00)
+            : Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
+        var hoverCard = new Border
+        {
+            Background = new SolidColorBrush(hoverBackdrop),
+            BorderBrush = new SolidColorBrush(hoverBorderColor),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            Padding = new Thickness(10, 8, 12, 8),
+            Margin = new Thickness(10, 0, 10, 10),
+            MaxWidth = 220,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = hoverStack
+        };
+        layers.Children.Add(hoverCard);
+
+        var selectionBorder = new Border
+        {
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            BorderThickness = new Thickness(1),
+            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            Child = layers
+        };
+        var selectionRing = new Border
+        {
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            BorderThickness = new Thickness(2),
+            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill),
+            Background = null,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
+        var selectionCheck = new FontIcon
+        {
+            Glyph = "\uE73E",
+            FontSize = 12,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.TextOnAccent),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var selectionIndicator = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(8, 8, 0, 0),
+            Visibility = _multiSelectMode ? Visibility.Visible : Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = selectionCheck
+        };
+        ApplyTileSelectionVisual(selectionRing, selectionIndicator, selectionCheck, selected);
+        var overlay = new Grid();
+        overlay.Children.Add(selectionBorder);
+        overlay.Children.Add(selectionRing);
+        overlay.Children.Add(selectionIndicator);
+
+        var button = new Button
+        {
+            Content = overlay,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch
+        };
+        AlbumTheme.BareButton(button, AlbumTheme.CardCornerRadius);
+        var flyout = new MenuFlyout();
+        flyout.Opening += (_, _) =>
+        {
+            if (flyout.Items.Count == 0)
+            {
+                PopulateScreenshotContextFlyout(flyout, contextRecords, index, record);
+            }
+        };
+        button.ContextFlyout = flyout;
+
+        _tileRefs.Add(new TileRef(record.Id, selectionRing, selectionIndicator, selectionCheck));
+        button.Click += (_, _) =>
+        {
+            if (_multiSelectMode)
+            {
+                if (!_selectedRecordIds.Add(record.Id))
+                {
+                    _selectedRecordIds.Remove(record.Id);
+                }
+
+                bool nextSelected = _selectedRecordIds.Contains(record.Id);
+                ApplyTileSelectionVisual(selectionRing, selectionIndicator, selectionCheck, nextSelected);
+                RefreshSelectionToolbar();
+                return;
+            }
+
+            if (!_isBatchBusy)
+            {
+                _ = OpenLightboxAsync(contextRecords, index);
+            }
+        };
+
+        bool coverLoadRequested = false;
+        Brush normalStroke = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
+        Brush hoverStroke = AlbumTheme.AccentBrushWithOpacity(0.65);
+        button.PointerEntered += (_, _) =>
+        {
+            hoverCard.Visibility = Visibility.Visible;
+            bool isSelected = _multiSelectMode && _selectedRecordIds.Contains(record.Id);
+            if (!isSelected)
+            {
+                selectionBorder.BorderBrush = hoverStroke;
+            }
+
+            if (!coverLoadRequested && !string.IsNullOrWhiteSpace(hoverCoverPath))
+            {
+                coverLoadRequested = true;
+                _ = LoadHoverCoverAsync(
+                    coverImage,
+                    coverPlaceholder,
+                    hoverCoverPath!,
+                    _gridViewCts?.Token ?? CancellationToken.None);
+            }
+        };
+        button.PointerExited += (_, _) =>
+        {
+            hoverCard.Visibility = Visibility.Collapsed;
+            selectionBorder.BorderBrush = normalStroke;
+        };
+
+        string? fullPath = TryGetFullPath(record);
+        if (!string.IsNullOrWhiteSpace(fullPath))
+        {
+            if (ThumbnailLoader.TryGetCachedFast(fullPath, 720, out BitmapImage? cached))
+            {
+                image.Source = cached;
+                placeholder.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                _gridLazyLoader.Register(button, image, placeholder, fullPath, 720);
+            }
+        }
+
+        return button;
+    }
+
+    private static async Task LoadHoverCoverAsync(
+        Image image,
+        FontIcon placeholder,
+        string path,
+        CancellationToken ct)
+    {
+        try
+        {
+            var bitmap = await ThumbnailLoader.LoadAsync(path, 48, ct);
+            if (ct.IsCancellationRequested || bitmap is null)
+            {
+                return;
+            }
+
+            image.Source = bitmap;
+            placeholder.Visibility = Visibility.Collapsed;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private FrameworkElement BuildGameCard(IGrouping<string, ScreenshotRecord> group)
+    {
+        List<ScreenshotRecord> records = group
+            .OrderByDescending(static record => record.CapturedAt)
+            .ToList();
+        ScreenshotRecord latest = records[0];
+        string displayName = ResolveGameName(latest);
+        HostGameInfo? game = ResolveGameInfo(latest);
+        string? coverPath = ResolveGameCoverPath(latest, game);
+
+        var placeholder = new FontIcon
+        {
+            Glyph = "\uE7FC",
+            FontSize = 28,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var coverImage = new Image
+        {
+            Stretch = Stretch.UniformToFill,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Visibility = Visibility.Visible
+        };
+        var coverLayers = new Grid
+        {
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius)
+        };
+        coverLayers.Children.Add(placeholder);
+        coverLayers.Children.Add(coverImage);
+        var hero = new AspectRatioPanel { AspectRatio = 3d / 4d };
+        hero.Children.Add(coverLayers);
+        var coverBorder = new Border
+        {
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            Child = hero
+        };
+
+        TextBlock nameBlock = new()
+        {
+            Text = displayName,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Border countPill = AlbumTheme.Pill($"{records.Count} 张");
+        TextBlock latestLabel = AlbumTheme.Line(
+            AlbumTheme.FormatRelativeTime(latest.CapturedAt),
+            11,
+            AlbumTheme.Muted);
+        var metaRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        metaRow.Children.Add(countPill);
+        metaRow.Children.Add(latestLabel);
+
+        var footer = new StackPanel
+        {
+            Spacing = 6,
+            Margin = new Thickness(10, 8, 10, 10)
+        };
+        footer.Children.Add(nameBlock);
+        footer.Children.Add(metaRow);
+
+        var cardContent = new StackPanel();
+        cardContent.Children.Add(coverBorder);
+        cardContent.Children.Add(footer);
+
+        var cardBorder = new Border
+        {
+            Background = AlbumTheme.GetBrush(null, AlbumTheme.CardBackground),
+            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            Child = cardContent
+        };
+        Brush normalStroke = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
+        Brush hoverStroke = AlbumTheme.AccentBrushWithOpacity(0.65);
+        cardBorder.PointerEntered += (_, _) => cardBorder.BorderBrush = hoverStroke;
+        cardBorder.PointerExited += (_, _) => cardBorder.BorderBrush = normalStroke;
+
+        var openButton = new Button
+        {
+            Content = cardBorder,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch
+        };
+        AlbumTheme.BareButton(openButton, AlbumTheme.CardCornerRadius);
+        openButton.Click += (_, _) => OpenGameGroup(group.Key);
+        ToolTipService.SetToolTip(openButton, $"{displayName}\n共 {records.Count} 张截图，点击筛选并查看");
+
+        var holder = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+        openButton.ContextFlyout = BuildGameCardContextFlyout(group.Key, records, game);
+        holder.Children.Add(openButton);
+        if (game is not null)
+        {
+            Button detailButton = AlbumTheme.IconButton("\uE8A7", "在 PotatoVN 中查看游戏详情", 30);
+            detailButton.HorizontalAlignment = HorizontalAlignment.Right;
+            detailButton.VerticalAlignment = VerticalAlignment.Top;
+            detailButton.Margin = new Thickness(0, 8, 8, 0);
+            detailButton.Background = new SolidColorBrush(Color.FromArgb(160, 10, 12, 16));
+            detailButton.Foreground = WhiteBrush;
+            detailButton.Click += (_, _) => OpenGameDetail(game.Uuid);
+            holder.Children.Add(detailButton);
+        }
+
+        if (!string.IsNullOrWhiteSpace(coverPath))
+        {
+            if (ThumbnailLoader.TryGetCachedFast(coverPath, 360, out BitmapImage? cached))
+            {
+                coverImage.Source = cached;
+                placeholder.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                _gamesLazyLoader.Register(coverBorder, coverImage, placeholder, coverPath!, 360);
+            }
+        }
+
+        return holder;
+    }
+
+    private void OpenGameGroup(string gameKey)
+    {
+        if (_isBatchBusy)
+        {
+            return;
+        }
+
+        SetSelectedGameKey(gameKey);
+        if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+        {
+            SetMediaFilterSilently("all");
+        }
+
+        _selectedRecordIds.Clear();
+        RefreshFilterLabels();
+        if (string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            RenderActiveView(resetScroll: true);
+        }
+        else
+        {
+            SwitchToView("grid");
+        }
+    }
+
+    private void PopulateScreenshotContextFlyout(
+        MenuFlyout flyout,
+        IReadOnlyList<ScreenshotRecord> contextRecords,
+        int index,
+        ScreenshotRecord record)
+    {
+        flyout.Items.Add(CreateContextMenuItem(
+            "查看大图",
+            "\uE740",
+            () =>
+            {
+                if (!_isBatchBusy)
+                {
+                    _ = OpenLightboxAsync(contextRecords, index);
+                }
+            }));
+        flyout.Items.Add(CreateContextMenuItem(
+            "复制图片",
+            "\uE8C8",
+            () => _ = CopyRecordImageAsync(record)));
+        flyout.Items.Add(CreateContextMenuItem(
+            record.IsFavorite ? "取消收藏" : "收藏",
+            record.IsFavorite ? "\uE735" : "\uE734",
+            () => _ = ToggleRecordFavoriteAsync(record)));
+        flyout.Items.Add(CreateContextMenuItem(
+            "修改归属…",
+            "\uE8EC",
+            () => _ = ReassignRecordAsync(record)));
+        flyout.Items.Add(CreateContextMenuItem(
+            "编辑备注…",
+            "\uE70F",
+            () => _ = EditRecordNoteAsync(record)));
+        flyout.Items.Add(CreateContextMenuItem(
+            "在文件管理器中显示",
+            "\uE838",
+            () => RevealRecordInFileManager(record)));
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(CreateContextMenuItem(
+            "移回原目录",
+            "\uE7A7",
+            () => _ = RestoreRecordToSourceAsync(record)));
+        flyout.Items.Add(CreateContextMenuItem(
+            "删除截图",
+            "\uE74D",
+            () => _ = DeleteRecordAsync(record)));
+    }
+
+    private MenuFlyout BuildGameCardContextFlyout(
+        string gameKey,
+        IReadOnlyList<ScreenshotRecord> records,
+        HostGameInfo? liveGame)
+    {
+        var flyout = new MenuFlyout();
+        flyout.Items.Add(CreateContextMenuItem(
+            "查看该作截图",
+            "\uE91B",
+            () => OpenGameGroup(gameKey)));
+
+        MenuFlyoutItem detailItem = CreateContextMenuItem(
+            "打开游戏详情",
+            "\uE8A7",
+            () =>
+            {
+                if (liveGame is not null)
+                {
+                    OpenGameDetail(liveGame.Uuid);
+                }
+            });
+        detailItem.IsEnabled = liveGame is not null;
+        flyout.Items.Add(detailItem);
+        flyout.Items.Add(CreateContextMenuItem(
+            "在文件管理器中打开",
+            "\uE838",
+            () => OpenContainingFolder(records[0])));
+        return flyout;
+    }
+
+    private static MenuFlyoutItem CreateContextMenuItem(string label, string glyph, Action onClick)
+    {
+        var item = new MenuFlyoutItem
+        {
+            Text = label,
+            Icon = new FontIcon { Glyph = glyph }
+        };
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    private async Task CopyRecordImageAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy)
+        {
+            return;
+        }
+
+        string? fullPath = TryGetFullPath(record);
+        if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, "图片文件不存在，无法复制。");
+            return;
+        }
+
+        try
+        {
+            await LightboxOverlay.CopyImageFileToClipboardAsync(fullPath);
+            Plugin.SafeLog(InfoBarSeverity.Success, "已复制图片到剪贴板");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"复制图片到剪贴板失败: {ex.Message}");
+        }
+    }
+
+    private async Task ToggleRecordFavoriteAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        bool next = !record.IsFavorite;
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        try
+        {
+            (bool ok, string? error) = await archive.SetFavoriteAsync(record.Id, next);
+            if (!ok)
+            {
+                Plugin.SafeLog(InfoBarSeverity.Warning, $"收藏操作失败: {error ?? "操作失败"}");
+                return;
+            }
+
+            record.IsFavorite = next;
+            Plugin.SafeLog(
+                InfoBarSeverity.Success,
+                next ? "已收藏截图" : "已取消收藏截图");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"收藏操作失败: {ex.Message}");
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            ReloadAfterGalleryAction();
+        }
+    }
+
+    private async Task ReassignRecordAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        List<HostGameInfo> games = Plugin.HostApi is { } hostApi
+            ? Plugin.Catalog.Extract(hostApi)
+            : _games.ToList();
+        Guid? currentUuid = Guid.TryParse(record.GameUuid, out Guid parsed) && parsed != Guid.Empty
+            ? parsed
+            : null;
+        GamePickResult? picked = await GamePickerDialog.ShowAsync(
+            "修改归属",
+            games,
+            currentUuid,
+            allowUnclassified: true,
+            ShowDialogGuardedAsync,
+            allowAllGames: false);
+        if (picked is null || !_isPageLoaded || _disposed || _isBatchBusy)
+        {
+            return;
+        }
+
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        try
+        {
+            (bool ok, string? error) = await archive.ReassignRecordAsync(
+                record.Id,
+                picked.SelectedGame,
+                _settings);
+            if (!ok)
+            {
+                Plugin.SafeLog(InfoBarSeverity.Warning, $"修改归属失败: {error ?? "操作失败"}");
+                return;
+            }
+
+            string? oldPath = TryGetFullPath(record);
+            if (!string.IsNullOrWhiteSpace(oldPath))
+            {
+                ThumbnailLoader.InvalidatePath(oldPath);
+            }
+
+            ScreenshotRecord? updated = Plugin.Store.LoadIndex()
+                .FirstOrDefault(candidate => string.Equals(candidate.Id, record.Id, StringComparison.Ordinal));
+            if (updated is not null)
+            {
+                string? newPath = TryGetFullPath(updated);
+                if (!string.IsNullOrWhiteSpace(newPath))
+                {
+                    ThumbnailLoader.InvalidatePath(newPath);
+                }
+            }
+
+            Plugin.SafeLog(InfoBarSeverity.Success, $"已归属到：{picked.DisplayName}");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"修改归属失败: {ex.Message}");
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            ReloadAfterGalleryAction();
+        }
+    }
+
+    private async Task EditRecordNoteAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        var noteBox = new TextBox
+        {
+            Text = record.Note ?? string.Empty,
+            PlaceholderText = "写点备注…",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = 128,
+            Width = 380
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "编辑备注",
+            Content = noteBox,
+            PrimaryButtonText = "保存",
+            SecondaryButtonText = "清空",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        };
+
+        ContentDialogResult result = await ShowDialogGuardedAsync(dialog);
+        if (result == ContentDialogResult.None ||
+            !_isPageLoaded ||
+            _disposed ||
+            _isBatchBusy)
+        {
+            return;
+        }
+
+        string text = noteBox.Text ?? string.Empty;
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        try
+        {
+            if (result == ContentDialogResult.Secondary)
+            {
+                (bool ok, string? error) = await archive.SetNoteAsync(record.Id, null);
+                if (!ok)
+                {
+                    Plugin.SafeLog(InfoBarSeverity.Warning, $"保存备注失败: {error ?? "操作失败"}");
+                    return;
+                }
+
+                record.Note = null;
+                Plugin.SafeLog(InfoBarSeverity.Success, "备注已清空");
+            }
+            else
+            {
+                (bool ok, string? error) = await archive.SetNoteAsync(record.Id, text);
+                if (!ok)
+                {
+                    Plugin.SafeLog(InfoBarSeverity.Warning, $"保存备注失败: {error ?? "操作失败"}");
+                    return;
+                }
+
+                record.Note = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                Plugin.SafeLog(InfoBarSeverity.Success, "备注已更新");
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"保存备注失败: {ex.Message}");
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            ReloadAfterGalleryAction();
+        }
+    }
+
+    private void RevealRecordInFileManager(ScreenshotRecord record)
+    {
+        string? fullPath = TryGetFullPath(record);
+        if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, "图片文件不存在，无法在文件管理器中显示。");
+            return;
+        }
+
+        try
+        {
+            Process.Start("explorer.exe", $"/select,\"{fullPath}\"");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"在文件管理器中显示失败: {ex.Message}");
+        }
+    }
+
+    private async Task RestoreRecordToSourceAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        try
+        {
+            string? oldPath = TryGetFullPath(record);
+            (bool restored, _, string? error) =
+                await archive.RestoreRecordToSourceAsync(record.Id, _settings, addToIgnoredHistory: true);
+            if (!restored)
+            {
+                Plugin.SafeLog(InfoBarSeverity.Warning, $"移回原目录失败：{error ?? "未知错误"}");
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(oldPath))
+            {
+                ThumbnailLoader.InvalidatePath(oldPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"移回原目录失败: {ex.Message}");
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            ReloadAfterGalleryAction();
+        }
+    }
+
+    private async Task DeleteRecordAsync(ScreenshotRecord record)
+    {
+        if (_isBatchBusy || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        var deleteFileCheck = new CheckBox
+        {
+            Content = "同时删除磁盘上的图片文件",
+            IsChecked = true
+        };
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock
+        {
+            Text = $"确定删除“{record.OriginalFileName}”吗？此操作无法撤销。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        content.Children.Add(deleteFileCheck);
+        var dialog = new ContentDialog
+        {
+            Title = "删除截图",
+            Content = content,
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+
+        ContentDialogResult result = await ShowDialogGuardedAsync(dialog);
+        if (result != ContentDialogResult.Primary ||
+            !_isPageLoaded ||
+            _disposed ||
+            _isBatchBusy)
+        {
+            return;
+        }
+
+        bool deletePhysicalFile = deleteFileCheck.IsChecked == true;
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        try
+        {
+            string? oldPath = TryGetFullPath(record);
+            (bool ok, string? error) = await archive.DeleteRecordAsync(
+                record.Id,
+                deletePhysicalFile,
+                _settings);
+            if (!ok)
+            {
+                Plugin.SafeLog(InfoBarSeverity.Warning, $"删除截图失败: {error ?? "操作失败"}");
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(oldPath))
+            {
+                ThumbnailLoader.InvalidatePath(oldPath);
+            }
+
+            Plugin.SafeLog(
+                InfoBarSeverity.Success,
+                deletePhysicalFile ? "已删除截图及文件" : "已从相册移除截图");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"删除截图失败: {ex.Message}");
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            ReloadAfterGalleryAction();
+        }
+    }
+
+    private void ReloadAfterGalleryAction()
+    {
+        CancelRefresh();
+        _refreshPending = false;
+        if (_isPageLoaded && !_disposed)
+        {
+            ReloadData();
+            RenderActiveView(resetScroll: false);
+        }
+        else
+        {
+            RefreshSelectionToolbar();
+        }
+    }
+
+    private Border BuildEmptyAlbumState() => BuildEmptyState(
+        "\uE91B",
+        "还没有已归档的截图",
+        "开启自动归档后，Magpie（以及可选开启的 Windows 原生）新截图会按当前游玩作品自动整理；也可以立即扫描现有截图并按游玩记录智能归类。",
+        new EmptyAction("扫描并整理截图", "\uE81C", true, OpenHistoryOrganizer));
+
+    private Border BuildSearchEmptyState() => BuildEmptyState(
+        "\uE721",
+        "没有找到匹配的截图",
+        $"没有与“{_searchText.Trim()}”匹配的游戏名、文件名或备注。",
+        new EmptyAction("清除搜索", null, true, () => _searchBox.Text = string.Empty));
+
+    private Border BuildFilteredEmptyState()
+    {
+        if (string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal))
+        {
+            string title = _selectedGameKey is not null ? "这个游戏还没有收藏的截图" : "还没有收藏的截图";
+            return BuildEmptyState(
+                "\uE734",
+                title,
+                "切换筛选条件，或在灯箱中点击“收藏”，喜欢的画面就会出现在这里。",
+                new EmptyAction("清除筛选", null, true, ResetFiltersAndShowAll));
+        }
+
+        if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+        {
+            return BuildEmptyState(
+                "\uE73E",
+                "待归类是空的",
+                "所有截图都已经归属到具体游戏。新产生的未知截图会自动出现在这里。",
+                new EmptyAction("查看全部截图", null, true, ResetFiltersAndShowAll));
+        }
+
+        if (_selectedGameKey is not null)
+        {
+            string gameName = ResolveSelectedGameDisplayName();
+            return BuildEmptyState(
+                "\uE7FC",
+                "这个游戏还没有截图",
+                $"“{gameName}”在当前筛选条件下没有匹配的截图。",
+                new EmptyAction("查看全部游戏", null, true, ResetFiltersAndShowAll));
+        }
+
+        return BuildSearchEmptyState();
+    }
+
+    private Border BuildEmptyState(string glyph, string title, string description, params EmptyAction[] actions)
+    {
+        var stack = new StackPanel
+        {
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(16, 36, 16, 38)
+        };
+        stack.Children.Add(new FontIcon
+        {
+            Glyph = glyph,
+            FontSize = 30,
+            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Accent),
+            HorizontalAlignment = HorizontalAlignment.Center
+        });
+        TextBlock titleBlock = AlbumTheme.Text(title, 19, AlbumTheme.Primary, FontWeights.SemiBold);
+        titleBlock.HorizontalAlignment = HorizontalAlignment.Center;
+        titleBlock.TextAlignment = TextAlignment.Center;
+        stack.Children.Add(titleBlock);
+        TextBlock descriptionBlock = AlbumTheme.Text(description, 13, AlbumTheme.Secondary);
+        descriptionBlock.HorizontalAlignment = HorizontalAlignment.Center;
+        descriptionBlock.TextAlignment = TextAlignment.Center;
+        descriptionBlock.MaxWidth = 560;
+        stack.Children.Add(descriptionBlock);
+
+        if (actions.Length > 0)
+        {
+            var actionRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+            foreach (EmptyAction action in actions)
+            {
+                Button button = AlbumTheme.ActionButton(action.Label, action.Glyph, action.Accent);
+                button.Click += (_, _) => action.OnClick();
+                actionRow.Children.Add(button);
+            }
+
+            stack.Children.Add(actionRow);
+        }
+
+        return AlbumTheme.Card(
+            stack,
+            inner: false,
+            radius: AlbumTheme.CardCornerRadius,
+            padding: new Thickness(20, 14, 20, 24));
+    }
+
+    private async Task OpenLightboxAsync(IReadOnlyList<ScreenshotRecord> records, int index)
+    {
+        if (_lightbox.IsOpen || records.Count == 0)
+        {
+            return;
+        }
+
+        _header.Visibility = Visibility.Collapsed;
+        _scrollViewer.Visibility = Visibility.Collapsed;
+        await _lightbox.OpenAsync(records, index, _settings, _games);
+    }
+
+    private void OpenGameDetail(Guid gameUuid)
+    {
+        IPotatoVnApi? hostApi = Plugin.HostApi;
+        if (hostApi is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Galgame? game = hostApi.GetAllGames()?.FirstOrDefault(candidate => candidate is not null && candidate.Uuid == gameUuid);
+            if (game is null)
+            {
+                Plugin.SafeLog(InfoBarSeverity.Warning, "未在 PotatoVN 游戏库中找到对应作品。");
+                return;
+            }
+
+            hostApi.NavigateTo(PageEnum.GalgamePage, new GalgamePageNavParameter
+            {
+                Galgame = game,
+                StartGame = false
+            });
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"跳转游戏详情页失败: {ex.Message}");
+        }
+    }
+
+    private void OpenSelectedGameFolder()
+    {
+        ScreenshotRecord? record = FindSelectedGameRecord();
+        if (record is null)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, "该游戏还没有已归档的截图文件夹。");
+            return;
+        }
+
+        OpenContainingFolder(record);
+    }
+
+    private void OpenContainingFolder(ScreenshotRecord record)
+    {
+        string? fullPath = TryGetFullPath(record);
+        string? directory = string.IsNullOrWhiteSpace(fullPath) ? null : Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, "截图目录不存在，无法打开。");
+            return;
+        }
+
+        try
+        {
+            Process.Start("explorer.exe", $"\"{directory}\"");
+        }
+        catch (Exception ex)
+        {
+            Plugin.SafeLog(InfoBarSeverity.Warning, $"打开截图目录失败: {ex.Message}");
+        }
+    }
+
+    private void ResetFiltersAndShowAll()
+    {
+        SetSelectedGameKey(null);
+        SetMediaFilterSilently("all");
+        bool searchChanged = !string.IsNullOrEmpty(_searchText);
+        _suppressSearchChange = true;
+        try
+        {
+            _searchBox.Text = string.Empty;
+        }
+        finally
+        {
+            _suppressSearchChange = false;
+        }
+
+        _searchText = string.Empty;
+        if (searchChanged)
+        {
+            MarkAllViewsDirty();
+        }
+
+        _selectedRecordIds.Clear();
+        RefreshFilterLabels();
+        if (string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            RenderActiveView(resetScroll: true);
+        }
+        else
+        {
+            SwitchToView("grid");
+        }
+    }
+
+    private void ShowUnclassifiedGrid()
+    {
+        SetSelectedGameKey(null);
+        SetMediaFilterSilently("unclassified");
+        _selectedRecordIds.Clear();
+        RefreshFilterLabels();
+        if (string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            RenderActiveView(resetScroll: true);
+        }
+        else
+        {
+            SwitchToView("grid");
+        }
+    }
+
+    private void SetMediaFilterSilently(string filter)
+    {
+        string normalizedFilter = NormalizeMediaFilter(filter);
+        if (!string.Equals(_mediaFilter, normalizedFilter, StringComparison.Ordinal))
+        {
+            _mediaFilter = normalizedFilter;
+            MarkAllViewsDirty();
+        }
+
+        _updatingToolbar = true;
+        try
+        {
+            UpdateMediaFilterVisuals();
+        }
+        finally
+        {
+            _updatingToolbar = false;
+        }
+    }
+
+    private void UpdateMediaFilterVisuals()
+    {
+        _mediaAllItem.IsChecked = string.Equals(_mediaFilter, "all", StringComparison.Ordinal);
+        _mediaFavoritesItem.IsChecked = string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal);
+        _mediaUnclassifiedItem.IsChecked = string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal);
+        _mediaFilterText.Text = _mediaFilter switch
+        {
+            "favorites" => _mediaFavoritesItem.Text,
+            "unclassified" => _mediaUnclassifiedItem.Text,
+            _ => _mediaAllItem.Text
+        };
+    }
+
+    private static string NormalizeMediaFilter(string? rawFilter) => rawFilter switch
+    {
+        "favorites" => "favorites",
+        "unclassified" => "unclassified",
+        _ => "all"
+    };
+
+    private bool TryGetSelectedGameUuid(out Guid uuid)
+    {
+        const string prefix = "uuid:";
+        if (_selectedGameKey is not null &&
+            _selectedGameKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParse(_selectedGameKey[prefix.Length..], out uuid) &&
+            uuid != Guid.Empty)
+        {
+            return true;
+        }
+
+        uuid = Guid.Empty;
+        return false;
+    }
+
+    private HostGameInfo? ResolveSelectedHostGame()
+    {
+        return TryGetSelectedGameUuid(out Guid uuid) &&
+               _gamesByUuid.TryGetValue(uuid, out HostGameInfo? game)
+            ? game
+            : null;
+    }
+
+    private ScreenshotRecord? FindSelectedGameRecord()
+    {
+        if (_selectedGameKey is null)
+        {
+            return null;
+        }
+
+        return _records.FirstOrDefault(record =>
+            !IsUnclassified(record) &&
+            string.Equals(GetGameGroupKey(record), _selectedGameKey, StringComparison.Ordinal));
+    }
+
+    private string ResolveSelectedGameDisplayName()
+    {
+        if (_selectedGameKey is null)
+        {
+            return "全部游戏";
+        }
+
+        if (ResolveSelectedHostGame() is { } game && !string.IsNullOrWhiteSpace(game.DisplayName))
+        {
+            return game.DisplayName;
+        }
+
+        ScreenshotRecord? record = FindSelectedGameRecord();
+        if (record is not null)
+        {
+            return ResolveGameName(record);
+        }
+
+        return "全部游戏";
+    }
+
+    private string? ResolveGameCoverPath(ScreenshotRecord latest, HostGameInfo? game)
+    {
+        if (game is not null)
+        {
+            foreach (string? candidate in new[] { game.CoverImagePath, game.HeaderImagePath })
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        string? latestPath = TryGetFullPath(latest);
+        if (!string.IsNullOrWhiteSpace(latestPath) && File.Exists(latestPath))
+        {
+            return latestPath;
+        }
+
+        return null;
+    }
+
+    private HostGameInfo? ResolveGameInfo(ScreenshotRecord record)
+    {
+        return Guid.TryParse(record.GameUuid, out Guid uuid) &&
+               uuid != Guid.Empty &&
+               _gamesByUuid.TryGetValue(uuid, out HostGameInfo? game)
+            ? game
+            : null;
+    }
+
+    private string ResolveGameName(ScreenshotRecord record)
+    {
+        if (Guid.TryParse(record.GameUuid, out Guid uuid) &&
+            uuid != Guid.Empty &&
+            _gamesByUuid.TryGetValue(uuid, out HostGameInfo? game) &&
+            !string.IsNullOrWhiteSpace(game.DisplayName))
+        {
+            return game.DisplayName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(record.GameNameSnapshot))
+        {
+            return record.GameNameSnapshot;
+        }
+
+        return "未归类";
+    }
+
+    private static bool IsUnclassified(ScreenshotRecord record) => string.IsNullOrWhiteSpace(record.GameUuid);
+
+    private static string GetGameGroupKey(ScreenshotRecord record)
+    {
+        if (Guid.TryParse(record.GameUuid, out Guid uuid) && uuid != Guid.Empty)
+        {
+            return "uuid:" + uuid.ToString("D");
+        }
+
+        return "name:" + (record.GameNameSnapshot ?? string.Empty);
+    }
+
+    private bool MatchesSearch(ScreenshotRecord record)
+    {
+        string query = _searchText.Trim();
+        if (query.Length == 0)
+        {
+            return true;
+        }
+
+        string fileName = Path.GetFileName(record.RelativePath ?? string.Empty);
+        return Contains(ResolveGameName(record)) ||
+               Contains(record.GameNameSnapshot) ||
+               Contains(record.OriginalFileName) ||
+               Contains(fileName) ||
+               Contains(record.Note);
+
+        bool Contains(string? value) => !string.IsNullOrWhiteSpace(value) &&
+                                        value.Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string? TryGetFullPath(ScreenshotRecord record)
+    {
+        return ScreenshotArchiveService.ResolveArchiveFilePath(_settings.ArchiveRoot, record.RelativePath);
+    }
+
+    private void PruneSelectionToVisibleGrid()
+    {
+        if (!_multiSelectMode || _visibleGridRecords.Count == 0)
+        {
+            _selectedRecordIds.Clear();
+            return;
+        }
+
+        var visibleIds = new HashSet<string>(
+            _visibleGridRecords.Select(static record => record.Id),
+            StringComparer.Ordinal);
+        _selectedRecordIds.RemoveWhere(id => !visibleIds.Contains(id));
+    }
+
+    private void UpdateTileSelectionVisuals()
+    {
+        foreach (TileRef tile in _tileRefs)
+        {
+            bool selected = _multiSelectMode && _selectedRecordIds.Contains(tile.RecordId);
+            tile.Indicator.Visibility = _multiSelectMode ? Visibility.Visible : Visibility.Collapsed;
+            ApplyTileSelectionVisual(tile.SelectionRing, tile.Indicator, tile.Check, selected);
+        }
+    }
+
+    private static void ApplyTileSelectionVisual(
+        Border selectionRing,
+        Border indicator,
+        FontIcon check,
+        bool selected)
+    {
+        if (selected)
+        {
+            selectionRing.BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill);
+            selectionRing.Visibility = Visibility.Visible;
+            indicator.Background = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill);
+            indicator.BorderBrush = null;
+            indicator.BorderThickness = new Thickness(0);
+            check.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.TextOnAccent);
+            check.Visibility = Visibility.Visible;
+            return;
+        }
+
+        selectionRing.Visibility = Visibility.Collapsed;
+        indicator.Background = new SolidColorBrush(Color.FromArgb(64, 0, 0, 0));
+        indicator.BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.ControlStrongStroke);
+        indicator.BorderThickness = new Thickness(1);
+        check.Visibility = Visibility.Collapsed;
+    }
+
+    private static Button CreateViewModeButton(string glyph, string tooltip)
+    {
+        var button = new Button
+        {
+            Content = new FontIcon
+            {
+                Glyph = glyph,
+                FontSize = 15,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            },
+            Width = 32,
+            Height = 32,
+            MinWidth = 32,
+            MinHeight = 32,
+            Padding = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        ToolTipService.SetToolTip(button, tooltip);
+        return button;
+    }
+
+    private void ResetGridViewLoads()
+    {
+        CancelViewLoads(ref _gridViewCts);
+        _gridViewCts = new CancellationTokenSource();
+        _gridLazyLoader.Reset(_gridViewCts.Token);
+    }
+
+    private void ResetGamesViewLoads()
+    {
+        CancelViewLoads(ref _gamesViewCts);
+        _gamesViewCts = new CancellationTokenSource();
+        _gamesLazyLoader.Reset(_gamesViewCts.Token);
+    }
+
+    private void CancelViewLoads()
+    {
+        CancelViewLoads(ref _gridViewCts);
+        CancelViewLoads(ref _gamesViewCts);
+    }
+
+    private static void CancelViewLoads(ref CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            cts = null;
+        }
+    }
+
+    private void CancelRefresh()
+    {
+        if (_refreshCts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _refreshCts.Cancel();
+            _refreshCts.Dispose();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _refreshCts = null;
+        }
+    }
+
+    private void CancelSearch()
+    {
+        if (_searchCts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _searchCts.Cancel();
+            _searchCts.Dispose();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _searchCts = null;
+        }
+    }
+
+    private sealed record EmptyAction(string Label, string? Glyph, bool Accent, Action OnClick);
+
+    private sealed record GameFilterOption(
+        string Key,
+        string DisplayName,
+        int Count,
+        DateTimeOffset LatestCapturedAt,
+        HostGameInfo? HostGame);
+
+    private sealed record TileRef(string RecordId, Border SelectionRing, Border Indicator, FontIcon Check);
+}
