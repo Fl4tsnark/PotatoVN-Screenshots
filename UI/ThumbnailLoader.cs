@@ -10,6 +10,17 @@ using Windows.Storage.Streams;
 
 namespace PotatoVN.ScreenshotAlbum.UI;
 
+internal enum ThumbnailLoadStatus
+{
+    Loaded,
+    Missing,
+    InvalidImage
+}
+
+internal readonly record struct ThumbnailLoadResult(
+    BitmapImage? Bitmap,
+    ThumbnailLoadStatus Status);
+
 internal static class ThumbnailLoader
 {
     private const int MaxCacheEntries = 260;
@@ -68,14 +79,23 @@ internal static class ThumbnailLoader
 
     public static async Task<BitmapImage?> LoadAsync(string path, int decodePixelWidth, CancellationToken ct)
     {
+        ThumbnailLoadResult result = await LoadWithStatusAsync(path, decodePixelWidth, ct).ConfigureAwait(false);
+        return result.Bitmap;
+    }
+
+    public static async Task<ThumbnailLoadResult> LoadWithStatusAsync(
+        string path,
+        int decodePixelWidth,
+        CancellationToken ct)
+    {
         if (string.IsNullOrWhiteSpace(path))
         {
-            return null;
+            return new ThumbnailLoadResult(null, ThumbnailLoadStatus.Missing);
         }
 
-        if (decodePixelWidth > 0 && TryGetCachedFast(path, decodePixelWidth, out BitmapImage? fastCached))
+        if (decodePixelWidth > 0 && TryGetCachedFast(path, decodePixelWidth, out BitmapImage? fastCached) && fastCached is not null)
         {
-            return fastCached;
+            return new ThumbnailLoadResult(fastCached, ThumbnailLoadStatus.Loaded);
         }
 
         ct.ThrowIfCancellationRequested();
@@ -96,15 +116,20 @@ internal static class ThumbnailLoader
                     var fileInfo = new FileInfo(normalizedPath);
                     if (!fileInfo.Exists)
                     {
-                        return default;
+                        return new PreparedLoad(null, null, null, false, null, ThumbnailLoadStatus.Missing);
                     }
 
                     fileSize = fileInfo.Length;
+                    if (fileSize <= 0)
+                    {
+                        return new PreparedLoad(null, null, null, false, null, ThumbnailLoadStatus.InvalidImage);
+                    }
+
                     lastWriteTicks = fileInfo.LastWriteTimeUtc.Ticks;
                 }
                 catch
                 {
-                    return default;
+                    return new PreparedLoad(null, null, null, false, null, ThumbnailLoadStatus.Missing);
                 }
 
                 string? cacheKey = decodePixelWidth > 0
@@ -113,9 +138,9 @@ internal static class ThumbnailLoader
                 string? fastPathKey = cacheKey is null
                     ? null
                     : BuildFastPathKey(normalizedPath, decodePixelWidth);
-                if (cacheKey is not null && TryGetCached(cacheKey, out BitmapImage? cached))
+                if (cacheKey is not null && TryGetCached(cacheKey, out BitmapImage? cached) && cached is not null)
                 {
-                    return new PreparedLoad(cacheKey, fastPathKey, null, false, cached);
+                    return new PreparedLoad(cacheKey, fastPathKey, null, false, cached, ThumbnailLoadStatus.Loaded);
                 }
 
                 await IoGate.WaitAsync(ct).ConfigureAwait(false);
@@ -126,11 +151,22 @@ internal static class ThumbnailLoader
                     {
                         (byte[] bytes, bool isPreScaledThumb) loaded =
                             await LoadThumbnailBytesAsync(cacheKey, normalizedPath, decodePixelWidth, ct).ConfigureAwait(false);
-                        return new PreparedLoad(cacheKey, fastPathKey, loaded.bytes, loaded.isPreScaledThumb, null);
+                        return new PreparedLoad(cacheKey, fastPathKey, loaded.bytes, loaded.isPreScaledThumb, null, ThumbnailLoadStatus.Loaded);
                     }
 
                     byte[] bytes = await ReadAllBytesAsync(normalizedPath, ct).ConfigureAwait(false);
-                    return new PreparedLoad(null, null, bytes, false, null);
+                    return new PreparedLoad(null, null, bytes, false, null, ThumbnailLoadStatus.Loaded);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    ThumbnailLoadStatus failStatus = File.Exists(normalizedPath)
+                        ? ThumbnailLoadStatus.InvalidImage
+                        : ThumbnailLoadStatus.Missing;
+                    return new PreparedLoad(null, null, null, false, null, failStatus);
                 }
                 finally
                 {
@@ -144,18 +180,21 @@ internal static class ThumbnailLoader
         }
         catch
         {
-            return null;
+            return new ThumbnailLoadResult(null, ThumbnailLoadStatus.InvalidImage);
         }
 
         ct.ThrowIfCancellationRequested();
         if (loadResult.CachedBitmap is not null)
         {
-            return loadResult.CachedBitmap;
+            return new ThumbnailLoadResult(loadResult.CachedBitmap, ThumbnailLoadStatus.Loaded);
         }
 
         if (loadResult.Bytes is null)
         {
-            return null;
+            ThumbnailLoadStatus status = loadResult.Status == ThumbnailLoadStatus.Loaded
+                ? ThumbnailLoadStatus.InvalidImage
+                : loadResult.Status;
+            return new ThumbnailLoadResult(null, status);
         }
 
         await UiDecodeGate.WaitAsync(ct).ConfigureAwait(false);
@@ -170,7 +209,7 @@ internal static class ThumbnailLoader
                 AddOrUpdateCache(loadResult.CacheKey, loadResult.FastPathKey, bitmap);
             }
 
-            return bitmap;
+            return new ThumbnailLoadResult(bitmap, ThumbnailLoadStatus.Loaded);
         }
         catch (OperationCanceledException)
         {
@@ -178,7 +217,7 @@ internal static class ThumbnailLoader
         }
         catch
         {
-            return null;
+            return new ThumbnailLoadResult(null, ThumbnailLoadStatus.InvalidImage);
         }
         finally
         {
@@ -729,7 +768,8 @@ internal static class ThumbnailLoader
         string? FastPathKey,
         byte[]? Bytes,
         bool IsPreScaledThumb,
-        BitmapImage? CachedBitmap);
+        BitmapImage? CachedBitmap,
+        ThumbnailLoadStatus Status);
 
     private readonly record struct DiskCacheFile(
         FileInfo Info,

@@ -34,14 +34,21 @@ internal sealed class ViewportLazyLoader : IDisposable
         _scrollViewer.SizeChanged += OnSizeChanged;
     }
 
-    public void Register(FrameworkElement anchor, Image image, FontIcon placeholder, string path, int decodePixelWidth)
+    public void Register(
+        FrameworkElement anchor,
+        Image image,
+        FontIcon placeholder,
+        string path,
+        int decodePixelWidth,
+        Action<ThumbnailLoadStatus>? onLoadFailed = null,
+        Action? onLoaded = null)
     {
         if (_disposed || anchor is null || image is null || placeholder is null || string.IsNullOrWhiteSpace(path))
         {
             return;
         }
 
-        _pending.Add(new PendingThumb(anchor, image, placeholder, path, decodePixelWidth));
+        _pending.Add(new PendingThumb(anchor, image, placeholder, path, decodePixelWidth, onLoadFailed, onLoaded));
     }
 
     public void Reset(CancellationToken ct)
@@ -379,34 +386,47 @@ internal sealed class ViewportLazyLoader : IDisposable
                 return;
             }
 
-            BitmapImage? bitmap = await ThumbnailLoader.LoadAsync(pending.Path, pending.DecodePixelWidth, ct);
+            ThumbnailLoadResult result = await ThumbnailLoader.LoadWithStatusAsync(pending.Path, pending.DecodePixelWidth, ct);
             if (ct.IsCancellationRequested)
             {
                 return;
             }
 
-            if (bitmap is not null)
+            if (result.Bitmap is not null)
             {
-                pending.Image.Source = bitmap;
+                pending.Image.Source = result.Bitmap;
+                pending.OnLoaded?.Invoke();
                 pending.Placeholder.Visibility = Visibility.Collapsed;
                 return;
             }
 
-            RetryPending(pending, ct);
+            if (result.Status == ThumbnailLoadStatus.Missing)
+            {
+                pending.OnLoadFailed?.Invoke(ThumbnailLoadStatus.Missing);
+                return;
+            }
+
+            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct);
         }
         catch (OperationCanceledException)
         {
         }
         catch
         {
-            RetryPending(pending, ct);
+            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct);
         }
     }
 
-    private void RetryPending(PendingThumb pending, CancellationToken ct)
+    private void RetryPending(PendingThumb pending, ThumbnailLoadStatus failStatus, CancellationToken ct)
     {
-        if (_disposed || ct.IsCancellationRequested || pending.Attempts >= 2)
+        if (_disposed || ct.IsCancellationRequested)
         {
+            return;
+        }
+
+        if (pending.Attempts >= 1)
+        {
+            pending.OnLoadFailed?.Invoke(failStatus);
             return;
         }
 
@@ -443,6 +463,8 @@ internal sealed class ViewportLazyLoader : IDisposable
         FontIcon Placeholder,
         string Path,
         int DecodePixelWidth,
+        Action<ThumbnailLoadStatus>? OnLoadFailed = null,
+        Action? OnLoaded = null,
         int Attempts = 0);
 
     private readonly record struct LoadCandidate(int Index, double Top, double Distance);

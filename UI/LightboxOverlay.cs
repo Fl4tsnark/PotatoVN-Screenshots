@@ -29,7 +29,9 @@ internal sealed class LightboxOverlay : Grid
     private readonly TextBlock _metaText;
     private readonly TextBlock _indexText;
     private readonly TextBlock _statusText;
+    private readonly Button _statusActionButton;
     private readonly Border _statusToast;
+    private Action? _statusAction;
     private readonly Button _previousButton;
     private readonly Button _nextButton;
     private readonly Button _closeButton;
@@ -201,9 +203,34 @@ internal sealed class LightboxOverlay : Grid
         {
             FontSize = 12,
             HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
             TextAlignment = TextAlignment.Center,
             TextWrapping = TextWrapping.NoWrap
         };
+        _statusActionButton = new Button
+        {
+            FontSize = 12,
+            Padding = new Thickness(8, 2, 8, 3),
+            MinHeight = 24,
+            MinWidth = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+            Visibility = Visibility.Collapsed
+        };
+        _statusActionButton.Click += (_, _) =>
+        {
+            Action? action = _statusAction;
+            HideStatus();
+            action?.Invoke();
+        };
+        var statusContent = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        statusContent.Children.Add(_statusText);
+        statusContent.Children.Add(_statusActionButton);
         _statusToast = new Border
         {
             CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
@@ -214,7 +241,7 @@ internal sealed class LightboxOverlay : Grid
             Margin = new Thickness(0, 0, 0, 14),
             IsHitTestVisible = false,
             Visibility = Visibility.Collapsed,
-            Child = _statusText
+            Child = statusContent
         };
         viewport.Children.Add(_statusToast);
 
@@ -423,12 +450,15 @@ internal sealed class LightboxOverlay : Grid
         HideStatus();
 
         BitmapImage? bitmap = null;
+        ThumbnailLoadStatus loadStatus = ThumbnailLoadStatus.Missing;
         string? fullPath = TryGetFullPath(record);
         if (!string.IsNullOrWhiteSpace(fullPath))
         {
             try
             {
-                bitmap = await ThumbnailLoader.LoadAsync(fullPath, 0, ct);
+                ThumbnailLoadResult loadResult = await ThumbnailLoader.LoadWithStatusAsync(fullPath, 0, ct);
+                bitmap = loadResult.Bitmap;
+                loadStatus = loadResult.Status;
             }
             catch (OperationCanceledException)
             {
@@ -437,6 +467,7 @@ internal sealed class LightboxOverlay : Grid
             catch
             {
                 bitmap = null;
+                loadStatus = ThumbnailLoadStatus.InvalidImage;
             }
         }
 
@@ -449,6 +480,12 @@ internal sealed class LightboxOverlay : Grid
         _loadingRing.Visibility = Visibility.Collapsed;
         _image.Source = bitmap;
         _image.Visibility = bitmap is null ? Visibility.Collapsed : Visibility.Visible;
+        if (bitmap is null)
+        {
+            _errorText.Text = loadStatus == ThumbnailLoadStatus.Missing
+                ? "图片文件不存在（可能已被外部删除或移动）"
+                : "无法加载图片（文件可能已损坏）";
+        }
         _errorText.Visibility = bitmap is null ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -774,7 +811,32 @@ internal sealed class LightboxOverlay : Grid
         string? fullPath = TryGetFullPath(record);
         if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
         {
-            ShowStatus("图片文件不存在", true);
+            string? parentDir = string.IsNullOrWhiteSpace(fullPath) ? null : Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
+            {
+                string dirToOpen = parentDir;
+                ShowStatus(
+                    "图片文件不存在（可能已被外部删除或移动）",
+                    isError: true,
+                    actionLabel: "打开所在目录",
+                    onAction: () =>
+                    {
+                        try
+                        {
+                            Process.Start("explorer.exe", $"\"{dirToOpen}\"");
+                        }
+                        catch (Exception ex)
+                        {
+                            ShowStatus($"打开所在目录失败：{ex.Message}", true);
+                            _log(InfoBarSeverity.Warning, $"打开截图目录失败: {ex.Message}");
+                        }
+                    });
+            }
+            else
+            {
+                ShowStatus("图片文件及所在目录均不存在", true);
+            }
+
             return;
         }
 
@@ -955,52 +1017,67 @@ internal sealed class LightboxOverlay : Grid
         }
     }
 
-    private void ShowStatus(string text, bool isError = false)
+    private void ShowStatus(string text, bool isError = false, string? actionLabel = null, Action? onAction = null)
     {
         _statusText.Text = text;
         _statusIsError = isError;
+        bool hasAction = !string.IsNullOrWhiteSpace(actionLabel) && onAction is not null;
+        _statusAction = hasAction ? onAction : null;
+        _statusActionButton.Content = hasAction ? actionLabel : string.Empty;
+        _statusActionButton.Visibility = hasAction ? Visibility.Visible : Visibility.Collapsed;
+        _statusToast.IsHitTestVisible = hasAction;
         ApplyStatusBrush();
         _statusToast.Visibility = Visibility.Visible;
-        RestartStatusTimer();
+        RestartStatusTimer(hasAction ? 5500 : 2200);
     }
 
     private void HideStatus()
     {
         CancelStatusTimer();
         _statusToast.Visibility = Visibility.Collapsed;
+        _statusToast.IsHitTestVisible = false;
         _statusText.Text = string.Empty;
+        _statusAction = null;
+        _statusActionButton.Visibility = Visibility.Collapsed;
         _statusIsError = false;
     }
 
-    private void RestartStatusTimer()
+    private void RestartStatusTimer(int durationMilliseconds = 2200)
     {
         CancelStatusTimer();
         var cts = new CancellationTokenSource();
         _statusCts = cts;
-        _ = AutoHideStatusAsync(cts);
+        _ = AutoHideStatusAsync(cts, durationMilliseconds);
     }
 
-    private async Task AutoHideStatusAsync(CancellationTokenSource cts)
+    private async Task AutoHideStatusAsync(CancellationTokenSource cts, int durationMilliseconds)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(2200), cts.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(durationMilliseconds), cts.Token);
+            if (!ReferenceEquals(_statusCts, cts) || cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _statusCts = null;
+            _statusToast.Visibility = Visibility.Collapsed;
+            _statusToast.IsHitTestVisible = false;
+            _statusText.Text = string.Empty;
+            _statusAction = null;
+            _statusActionButton.Visibility = Visibility.Collapsed;
+            _statusIsError = false;
+            cts.Dispose();
         }
         catch (OperationCanceledException)
         {
-            return;
         }
-
-        if (!ReferenceEquals(_statusCts, cts) || cts.IsCancellationRequested)
+        catch (ObjectDisposedException)
         {
-            return;
         }
-
-        _statusCts = null;
-        _statusToast.Visibility = Visibility.Collapsed;
-        _statusText.Text = string.Empty;
-        _statusIsError = false;
-        cts.Dispose();
+        catch
+        {
+        }
     }
 
     private void CancelStatusTimer()
@@ -1089,6 +1166,7 @@ internal sealed class LightboxOverlay : Grid
         StyleFluentButton(_copyButton, AlbumTheme.ControlCornerRadius, filled: true);
         StyleFluentButton(_deleteButton, AlbumTheme.ControlCornerRadius, filled: true);
         StyleFluentButton(_moreButton, AlbumTheme.ControlCornerRadius, filled: true);
+        StyleFluentButton(_statusActionButton, AlbumTheme.ControlCornerRadius, filled: true);
 
         SetButtonForeground(_closeButton, secondary);
         SetButtonForeground(_previousButton, primary);
@@ -1097,6 +1175,7 @@ internal sealed class LightboxOverlay : Grid
         SetButtonForeground(_copyButton, primary);
         SetButtonForeground(_deleteButton, ResolveDangerBrush());
         SetButtonForeground(_moreButton, primary);
+        SetButtonForeground(_statusActionButton, primary);
 
         ApplyStatusBrush();
     }

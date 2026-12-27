@@ -252,7 +252,13 @@ internal static class AlbumTheme
         };
         if (!string.IsNullOrEmpty(glyph))
         {
-            content.Children.Add(new FontIcon { Glyph = glyph, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
+            content.Children.Add(new FontIcon
+            {
+                Glyph = glyph,
+                FontSize = 14,
+                Margin = new Thickness(0, 1, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
         }
 
         content.Children.Add(new TextBlock { Text = label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
@@ -265,7 +271,7 @@ internal static class AlbumTheme
         {
             Content = ButtonContent(label, glyph),
             MinHeight = 32,
-            Padding = new Thickness(12, 0, 12, 1),
+            Padding = new Thickness(12, 0, 12, 0),
             VerticalContentAlignment = VerticalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             CornerRadius = new CornerRadius(ControlCornerRadius)

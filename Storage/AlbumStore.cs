@@ -245,17 +245,31 @@ internal sealed class AlbumStore
     /// <summary>
     /// Counts index entries whose archive files no longer exist without modifying the index.
     /// </summary>
-    public int CountMissingFiles(string archiveRoot)
+    public int CountMissingFiles(string archiveRoot) => FindMissingRecordIds(archiveRoot).Count;
+
+    /// <summary>
+    /// Returns the record IDs whose archive files no longer exist without modifying the index.
+    /// </summary>
+    public List<string> FindMissingRecordIds(string archiveRoot)
     {
         if (string.IsNullOrWhiteSpace(archiveRoot))
         {
-            return 0;
+            return new List<string>();
         }
 
         lock (_ioLock)
         {
             EnsureLoadedLocked();
-            return _cache!.Count(record => IsRecordFileMissing(archiveRoot, record.RelativePath));
+            var missing = new List<string>();
+            foreach (ScreenshotRecord record in _cache!)
+            {
+                if (IsRecordFileMissing(archiveRoot, record.RelativePath))
+                {
+                    missing.Add(record.Id);
+                }
+            }
+
+            return missing;
         }
     }
 
