@@ -1266,7 +1266,7 @@ internal sealed class LightboxOverlay : Grid
         SetButtonForeground(_nextButton, primary);
         SetButtonForeground(_favoriteButton, primary);
         SetButtonForeground(_copyButton, primary);
-        SetButtonForeground(_deleteButton, ResolveDangerBrush());
+        SetButtonForeground(_deleteButton, primary);
         SetButtonForeground(_moreButton, primary);
         SetButtonForeground(_statusActionButton, primary);
 
