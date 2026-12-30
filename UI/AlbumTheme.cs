@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.UI;
@@ -341,9 +342,11 @@ internal static class AlbumTheme
         element.Resources[key] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
     }
 
+    private static readonly SolidColorBrush SharedTransparentBrush = new(Microsoft.UI.Colors.Transparent);
+
     public static Button StyleSubtleButton(Button button, double cornerRadius = ControlCornerRadius)
     {
-        var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        SolidColorBrush transparent = SharedTransparentBrush;
         button.Background = transparent;
         button.BorderBrush = transparent;
         button.BorderThickness = new Thickness(0);
@@ -360,7 +363,7 @@ internal static class AlbumTheme
 
     public static Button BareButton(Button button, double cornerRadius = CardCornerRadius)
     {
-        var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        SolidColorBrush transparent = SharedTransparentBrush;
         button.Background = transparent;
         button.BorderBrush = transparent;
         button.BorderThickness = new Thickness(0);
@@ -381,62 +384,137 @@ internal static class AlbumTheme
         return button;
     }
 
+    private sealed class SelectionPillState
+    {
+        public required Border Chrome { get; init; }
+        public required TextBlock Label { get; init; }
+        public bool Selected { get; set; }
+        public bool IsPointerOver { get; set; }
+        public bool IsPressed { get; set; }
+    }
+
     public static Button SelectionPillButton(string label)
     {
         var text = new TextBlock
         {
             Text = label,
             FontSize = 12,
+            FontWeight = FontWeights.Normal,
             TextWrapping = TextWrapping.NoWrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var chrome = new Border
+        {
+            Child = text,
+            Padding = new Thickness(10, 0, 10, 0),
+            MinHeight = 26,
+            CornerRadius = new CornerRadius(ControlCornerRadius),
+            BorderThickness = new Thickness(1),
             VerticalAlignment = VerticalAlignment.Center
         };
 
         var button = new Button
         {
-            Content = text,
-            Padding = new Thickness(10, 0, 10, 0),
-            MinHeight = 26,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(ControlCornerRadius),
-            BorderThickness = new Thickness(1),
+            Content = chrome,
             VerticalAlignment = VerticalAlignment.Center
         };
+        BareButton(button, ControlCornerRadius);
+
+        var state = new SelectionPillState
+        {
+            Chrome = chrome,
+            Label = text
+        };
+        button.Tag = state;
+        button.PointerEntered += (_, _) =>
+        {
+            state.IsPointerOver = true;
+            UpdateSelectionPillVisual(button, state);
+        };
+        button.PointerExited += (_, _) =>
+        {
+            state.IsPointerOver = false;
+            state.IsPressed = false;
+            UpdateSelectionPillVisual(button, state);
+        };
+        button.PointerCanceled += (_, _) =>
+        {
+            state.IsPointerOver = false;
+            state.IsPressed = false;
+            UpdateSelectionPillVisual(button, state);
+        };
+        button.PointerCaptureLost += (_, _) =>
+        {
+            state.IsPressed = false;
+            UpdateSelectionPillVisual(button, state);
+        };
+        button.AddHandler(
+            UIElement.PointerPressedEvent,
+            new PointerEventHandler((_, _) =>
+            {
+                state.IsPressed = true;
+                UpdateSelectionPillVisual(button, state);
+            }),
+            handledEventsToo: true);
+        button.AddHandler(
+            UIElement.PointerReleasedEvent,
+            new PointerEventHandler((_, _) =>
+            {
+                state.IsPressed = false;
+                UpdateSelectionPillVisual(button, state);
+            }),
+            handledEventsToo: true);
+        button.IsEnabledChanged += (_, _) => UpdateSelectionPillVisual(button, state);
+
         ApplySelectionPillStyle(button, false);
         return button;
     }
 
     public static void ApplySelectionPillStyle(Button button, bool selected)
     {
-        Brush background = selected ? GetBrush(null, ControlFill) : GetBrush(null, Subtle);
-        Brush hoverBackground = selected ? GetBrush(null, CardBackground) : GetBrush(null, ControlFill);
-        Brush pressedBackground = GetBrush(null, Layer);
-        Brush foreground = GetBrush(null, selected ? Primary : Secondary);
-        Brush hoverForeground = GetBrush(null, Primary);
-        Brush disabledForeground = GetBrush(null, Muted);
-        Brush border = GetBrush(null, selected ? AccentFill : Stroke);
+        if (button.Tag is SelectionPillState state)
+        {
+            state.Selected = selected;
+            UpdateSelectionPillVisual(button, state);
+            return;
+        }
 
+        Brush background = selected ? GetBrush(null, ControlFill) : GetBrush(null, Subtle);
+        Brush foreground = GetBrush(null, selected ? Primary : Secondary);
+        Brush border = GetBrush(null, selected ? AccentFill : Stroke);
         button.Background = background;
         button.Foreground = foreground;
         button.BorderBrush = border;
         button.BorderThickness = new Thickness(1);
-        SetResourceBrush(button, "ButtonBackground", background);
-        SetResourceBrush(button, "ButtonBackgroundPointerOver", hoverBackground);
-        SetResourceBrush(button, "ButtonBackgroundPressed", pressedBackground);
-        SetResourceBrush(button, "ButtonBackgroundDisabled", background);
-        SetResourceBrush(button, "ButtonForeground", foreground);
-        SetResourceBrush(button, "ButtonForegroundPointerOver", hoverForeground);
-        SetResourceBrush(button, "ButtonForegroundPressed", hoverForeground);
-        SetResourceBrush(button, "ButtonForegroundDisabled", disabledForeground);
-        SetResourceBrush(button, "ButtonBorderBrush", border);
-        SetResourceBrush(button, "ButtonBorderBrushPointerOver", border);
-        SetResourceBrush(button, "ButtonBorderBrushPressed", border);
-        SetResourceBrush(button, "ButtonBorderBrushDisabled", border);
-
         if (button.Content is TextBlock textBlock)
         {
             textBlock.Foreground = foreground;
-            textBlock.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
+            textBlock.FontWeight = FontWeights.Normal;
         }
+    }
+
+    private static void UpdateSelectionPillVisual(Button button, SelectionPillState state)
+    {
+        bool enabled = button.IsEnabled;
+        Brush background = !enabled
+            ? GetBrush(null, state.Selected ? ControlFill : Subtle)
+            : state.IsPressed
+                ? GetBrush(null, Layer)
+                : state.IsPointerOver
+                    ? GetBrush(null, state.Selected ? CardBackground : ControlFill)
+                    : GetBrush(null, state.Selected ? ControlFill : Subtle);
+        Brush foreground = !enabled
+            ? GetBrush(null, Muted)
+            : state.Selected || state.IsPointerOver || state.IsPressed
+                ? GetBrush(null, Primary)
+                : GetBrush(null, Secondary);
+        Brush border = GetBrush(null, state.Selected ? AccentFill : Stroke);
+
+        state.Chrome.Background = background;
+        state.Chrome.BorderBrush = border;
+        state.Label.Foreground = foreground;
+        state.Label.FontWeight = FontWeights.Normal;
     }
 
     public static Style? ResolveContentDialogStyle() =>

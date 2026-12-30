@@ -54,14 +54,17 @@ internal sealed class HistoryOrganizerOverlay : Grid
     private long _scanGeneration;
     private long _executionGeneration;
     private long _renderGeneration;
+    private long _openSessionVersion;
     private BatchArchiveProgress? _lastProgress;
     private bool _isOpen;
     private bool _isScanning;
     private bool _isExecuting;
+    private bool _isRestoring;
     private bool _hasCompleted;
     private bool _showingIgnoredView;
     private bool _ignoredHostDirty = true;
     private bool _forceRefreshOnClose;
+    private bool _suppressFilterToggle;
     private string? _cleanupNotice;
     private string _cleanupNoticeTitle = "重复原图清理结果";
     private InfoBarSeverity _cleanupNoticeSeverity = InfoBarSeverity.Success;
@@ -150,6 +153,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
             "勾选时仅显示当日有 PotatoVN 游玩记录的其他截图；取消勾选可显示全部日期并手动归属或忽略");
         _playDaysOnlyCheckBox.Checked += OnPlayDaysOnlyToggle;
         _playDaysOnlyCheckBox.Unchecked += OnPlayDaysOnlyToggle;
+        SyncFilterCheckBoxesFromSettings();
 
         var headerActions = new StackPanel
         {
@@ -196,7 +200,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _footerPanel = new Border
         {
             Background = null,
-            Padding = new Thickness(20, 8, 20, 14),
+            Padding = new Thickness(20, 8, 22, 14),
             Visibility = Visibility.Collapsed
         };
 
@@ -221,11 +225,14 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return;
         }
 
+        _openSessionVersion++;
         _isOpen = true;
+        _isRestoring = false;
         _showingIgnoredView = false;
         _forceRefreshOnClose = false;
         Visibility = Visibility.Visible;
         ApplyTheme();
+        SyncFilterCheckBoxesFromSettings();
         _closeButton.Focus(FocusState.Programmatic);
         await ScanAsync(refreshGames: true);
     }
@@ -265,7 +272,14 @@ internal sealed class HistoryOrganizerOverlay : Grid
         }
     }
 
-    public void CloseForUninstall() => CloseCore(refreshAlbum: false, notifyClosed: false);
+    public void CloseForUninstall(bool permanently = false)
+    {
+        CloseCore(refreshAlbum: false, notifyClosed: false);
+        if (permanently)
+        {
+            _lazyLoader.Dispose();
+        }
+    }
 
     public void CloseFromKeyboard()
     {
@@ -542,7 +556,11 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _restoreAllIgnoredButton = null;
 
         _contentPanel.Children.Add(BuildKpiStrip(plan));
-        _contentPanel.Children.Add(BuildToolbar(plan));
+        if (!_isExecuting && !_hasCompleted)
+        {
+            _footerPanel.Child = BuildToolbar(plan);
+            _footerPanel.Visibility = Visibility.Visible;
+        }
         if (!string.IsNullOrWhiteSpace(_cleanupNotice))
         {
             _contentPanel.Children.Add(BuildCleanupNotice(
@@ -900,6 +918,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
                 rows.Children.Add(BuildDuplicateRow(plan.DuplicateItems[nextIndex]));
             }
 
+            _lazyLoader.Kick();
             UpdateSelectionToolbar();
             if (nextIndex < count)
             {
@@ -1300,9 +1319,11 @@ internal sealed class HistoryOrganizerOverlay : Grid
             DefaultButton = ContentDialogButton.Close
         };
 
+        long session = _openSessionVersion;
         ContentDialogResult result = await _showDialog(dialog);
         if (result != ContentDialogResult.Primary ||
             !_isOpen ||
+            session != _openSessionVersion ||
             _isScanning ||
             _isExecuting ||
             _plan is null)
@@ -2163,10 +2184,12 @@ internal sealed class HistoryOrganizerOverlay : Grid
         };
         restoreToSourceButton.Click += async (_, _) =>
         {
-            if (currentIndex < 0 ||
+            if (!_isOpen ||
+                currentIndex < 0 ||
                 currentIndex >= cluster.Items.Count ||
                 _isScanning ||
                 _isExecuting ||
+                _isRestoring ||
                 Plugin.Archive is not { } archive)
             {
                 return;
@@ -2178,36 +2201,58 @@ internal sealed class HistoryOrganizerOverlay : Grid
                 return;
             }
 
-            (bool restored, _, string? error) = await archive.RestoreRecordToSourceAsync(
-                target.ExistingRecordId,
-                _settings,
-                addToIgnoredHistory: true);
-            if (!restored)
+            long session = _openSessionVersion;
+            _isRestoring = true;
+            try
             {
-                _log(InfoBarSeverity.Warning, $"移回原目录失败: {error ?? "未知错误"}");
-                return;
-            }
-
-            _forceRefreshOnClose = true;
-            cluster.Items.Remove(target);
-            if (cluster.Items.Count == 0)
-            {
-                dialog.Hide();
-            }
-            else
-            {
-                if (currentIndex >= cluster.Items.Count)
+                (bool restored, _, string? error) = await archive.RestoreRecordToSourceAsync(
+                    target.ExistingRecordId,
+                    _settings,
+                    addToIgnoredHistory: true);
+                if (!restored)
                 {
-                    currentIndex = cluster.Items.Count - 1;
+                    _log(InfoBarSeverity.Warning, $"移回原目录失败: {error ?? "未知错误"}");
+                    return;
                 }
 
-                await RenderCurrentAsync();
-            }
+                if (!_isOpen || session != _openSessionVersion)
+                {
+                    return;
+                }
 
-            _cleanupNotice = "已移回原目录";
-            _cleanupNoticeTitle = "移回原目录";
-            _cleanupNoticeSeverity = InfoBarSeverity.Success;
-            _ = ScanAsync(preserveNotice: true, silentRefresh: true, preloadedGames: _games);
+                _forceRefreshOnClose = true;
+                cluster.Items.Remove(target);
+                if (cluster.Items.Count == 0)
+                {
+                    dialog.Hide();
+                }
+                else
+                {
+                    if (currentIndex >= cluster.Items.Count)
+                    {
+                        currentIndex = cluster.Items.Count - 1;
+                    }
+
+                    await RenderCurrentAsync();
+                }
+
+                if (!_isOpen || session != _openSessionVersion)
+                {
+                    return;
+                }
+
+                _cleanupNotice = "已移回原目录";
+                _cleanupNoticeTitle = "移回原目录";
+                _cleanupNoticeSeverity = InfoBarSeverity.Success;
+                _ = ScanAsync(preserveNotice: true, silentRefresh: true, preloadedGames: _games);
+            }
+            finally
+            {
+                if (session == _openSessionVersion)
+                {
+                    _isRestoring = false;
+                }
+            }
         };
 
         _ = RenderCurrentAsync();
@@ -2239,21 +2284,26 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return;
         }
 
-        _settings.IgnoredHistorySha256Prefixes ??= new List<string>();
-        var existing = new HashSet<string>(_settings.IgnoredHistorySha256Prefixes, StringComparer.OrdinalIgnoreCase);
         var removedSet = new HashSet<HistoryScreenshotItem>(toIgnore);
-        foreach (HistoryScreenshotItem item in toIgnore)
-        {
-            string key = item.Sha256Prefix.Trim().ToLowerInvariant();
-            if (existing.Add(key))
-            {
-                _settings.IgnoredHistorySha256Prefixes.Add(key);
-            }
-        }
+        List<string> keysToAdd = toIgnore
+            .Select(static item => item.Sha256Prefix.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         try
         {
-            Plugin.Store.SaveSettings(_settings);
+            _settings = Plugin.Store.UpdateSettings(latest =>
+            {
+                latest.IgnoredHistorySha256Prefixes ??= new List<string>();
+                var existing = new HashSet<string>(latest.IgnoredHistorySha256Prefixes, StringComparer.OrdinalIgnoreCase);
+                foreach (string key in keysToAdd)
+                {
+                    if (existing.Add(key))
+                    {
+                        latest.IgnoredHistorySha256Prefixes.Add(key);
+                    }
+                }
+            });
         }
         catch (Exception ex)
         {
@@ -2300,7 +2350,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
     private async Task RestoreClusterToSourceAsync(HistoryCluster cluster)
     {
-        if (!_isOpen || _isScanning || _isExecuting || _hasCompleted || Plugin.Archive is not { } archive)
+        if (!_isOpen || _isScanning || _isExecuting || _isRestoring || _hasCompleted || Plugin.Archive is not { } archive)
         {
             return;
         }
@@ -2315,44 +2365,66 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return;
         }
 
-        int restoredCount = 0;
-        string? firstError = null;
-        foreach (HistoryScreenshotItem target in targets)
+        long session = _openSessionVersion;
+        _isRestoring = true;
+        try
         {
-            (bool restored, _, string? error) = await archive.RestoreRecordToSourceAsync(
-                target.ExistingRecordId!,
-                _settings,
-                addToIgnoredHistory: true);
-            if (restored)
+            int restoredCount = 0;
+            string? firstError = null;
+            foreach (HistoryScreenshotItem target in targets)
             {
-                restoredCount++;
+                if (!_isOpen || session != _openSessionVersion)
+                {
+                    return;
+                }
+
+                (bool restored, _, string? error) = await archive.RestoreRecordToSourceAsync(
+                    target.ExistingRecordId!,
+                    _settings,
+                    addToIgnoredHistory: true);
+                if (restored)
+                {
+                    restoredCount++;
+                }
+                else
+                {
+                    firstError ??= error ?? "未知错误";
+                }
             }
-            else
+
+            if (restoredCount == 0)
             {
-                firstError ??= error ?? "未知错误";
+                _log(InfoBarSeverity.Warning, $"移回原目录失败: {firstError ?? "未知错误"}");
+                return;
+            }
+
+            if (!_isOpen || session != _openSessionVersion)
+            {
+                return;
+            }
+
+            _forceRefreshOnClose = true;
+            _cleanupNotice = restoredCount == targets.Count
+                ? $"已移回原目录 {restoredCount} 张"
+                : $"已移回原目录 {restoredCount} 张，{targets.Count - restoredCount} 张失败";
+            _cleanupNoticeTitle = "移回原目录";
+            _cleanupNoticeSeverity = restoredCount == targets.Count
+                ? InfoBarSeverity.Success
+                : InfoBarSeverity.Warning;
+            if (!string.IsNullOrWhiteSpace(firstError))
+            {
+                _log(InfoBarSeverity.Warning, $"移回原目录部分失败: {firstError}");
+            }
+
+            await ScanAsync(preserveNotice: true, silentRefresh: true, preloadedGames: _games);
+        }
+        finally
+        {
+            if (session == _openSessionVersion)
+            {
+                _isRestoring = false;
             }
         }
-
-        if (restoredCount == 0)
-        {
-            _log(InfoBarSeverity.Warning, $"移回原目录失败: {firstError ?? "未知错误"}");
-            return;
-        }
-
-        _forceRefreshOnClose = true;
-        _cleanupNotice = restoredCount == targets.Count
-            ? $"已移回原目录 {restoredCount} 张"
-            : $"已移回原目录 {restoredCount} 张，{targets.Count - restoredCount} 张失败";
-        _cleanupNoticeTitle = "移回原目录";
-        _cleanupNoticeSeverity = restoredCount == targets.Count
-            ? InfoBarSeverity.Success
-            : InfoBarSeverity.Warning;
-        if (!string.IsNullOrWhiteSpace(firstError))
-        {
-            _log(InfoBarSeverity.Warning, $"移回原目录部分失败: {firstError}");
-        }
-
-        await ScanAsync(preserveNotice: true, silentRefresh: true, preloadedGames: _games);
     }
 
     private void BuildIgnoredViewContent(HistoryScanPlan plan)
@@ -2429,6 +2501,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
                     _ignoredSectionHost.Children.Add(BuildIgnoredItemCard(plan.IgnoredItems[nextIndex]));
                 }
 
+                _lazyLoader.Kick();
                 if (nextIndex < plan.IgnoredItems.Count)
                 {
                     DispatcherQueue?.TryEnqueue(
@@ -2706,22 +2779,19 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return false;
         }
 
-        List<string> before = _settings.IgnoredHistorySha256Prefixes?.ToList() ?? new List<string>();
-        _settings.IgnoredHistorySha256Prefixes ??= new List<string>();
-        int removed = _settings.IgnoredHistorySha256Prefixes.RemoveAll(prefix =>
-            string.Equals(prefix?.Trim(), target, StringComparison.OrdinalIgnoreCase));
-        if (removed > 0)
+        try
         {
-            try
+            _settings = Plugin.Store.UpdateSettings(latest =>
             {
-                Plugin.Store.SaveSettings(_settings);
-            }
-            catch (Exception ex)
-            {
-                _settings.IgnoredHistorySha256Prefixes = before;
-                _log(InfoBarSeverity.Warning, $"恢复忽略列表失败: {ex.Message}");
-                return false;
-            }
+                latest.IgnoredHistorySha256Prefixes ??= new List<string>();
+                latest.IgnoredHistorySha256Prefixes.RemoveAll(prefix =>
+                    string.Equals(prefix?.Trim(), target, StringComparison.OrdinalIgnoreCase));
+            });
+        }
+        catch (Exception ex)
+        {
+            _log(InfoBarSeverity.Warning, $"恢复忽略列表失败: {ex.Message}");
+            return false;
         }
 
         _plan.IgnoredItems.Remove(item);
@@ -2741,16 +2811,22 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return;
         }
 
-        List<string> before = _settings.IgnoredHistorySha256Prefixes?.ToList() ?? new List<string>();
-        _settings.IgnoredHistorySha256Prefixes = new List<string>();
+        long session = _openSessionVersion;
         try
         {
-            Plugin.Store.SaveSettings(_settings);
+            _settings = Plugin.Store.UpdateSettings(latest =>
+            {
+                latest.IgnoredHistorySha256Prefixes = new List<string>();
+            });
         }
         catch (Exception ex)
         {
-            _settings.IgnoredHistorySha256Prefixes = before;
             _log(InfoBarSeverity.Warning, $"恢复忽略列表失败: {ex.Message}");
+            return;
+        }
+
+        if (!_isOpen || session != _openSessionVersion)
+        {
             return;
         }
 
@@ -3092,11 +3168,61 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _ = ScanAsync(refreshGames: true);
     }
 
+    private void SyncFilterCheckBoxesFromSettings()
+    {
+        bool includeOther = false;
+        bool playDaysOnly = true;
+        try
+        {
+            AlbumSettings settings = Plugin.Store.LoadSettings();
+            includeOther = settings.HistoryIncludeOtherScreenshots;
+            playDaysOnly = settings.HistoryPlayDaysOnly;
+        }
+        catch
+        {
+        }
+
+        _suppressFilterToggle = true;
+        try
+        {
+            _windowsNativeCheckBox.IsChecked = includeOther;
+            _playDaysOnlyCheckBox.IsChecked = playDaysOnly;
+            _playDaysOnlyCheckBox.Visibility = includeOther ? Visibility.Visible : Visibility.Collapsed;
+        }
+        finally
+        {
+            _suppressFilterToggle = false;
+        }
+    }
+
+    private void PersistFilterPreferences()
+    {
+        bool includeOther = _windowsNativeCheckBox.IsChecked == true;
+        bool playDaysOnly = _playDaysOnlyCheckBox.IsChecked == true;
+        try
+        {
+            _settings = Plugin.Store.UpdateSettings(s =>
+            {
+                s.HistoryIncludeOtherScreenshots = includeOther;
+                s.HistoryPlayDaysOnly = playDaysOnly;
+            });
+        }
+        catch
+        {
+        }
+    }
+
     private void OnWindowsNativeScanToggle(object sender, RoutedEventArgs e)
     {
         _playDaysOnlyCheckBox.Visibility = _windowsNativeCheckBox.IsChecked == true
             ? Visibility.Visible
             : Visibility.Collapsed;
+        if (_suppressFilterToggle)
+        {
+            return;
+        }
+
+        PersistFilterPreferences();
         if (!_isOpen || _isExecuting || _hasCompleted)
         {
             return;
@@ -3107,6 +3233,12 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
     private void OnPlayDaysOnlyToggle(object sender, RoutedEventArgs e)
     {
+        if (_suppressFilterToggle)
+        {
+            return;
+        }
+
+        PersistFilterPreferences();
         if (!_isOpen || _isExecuting || _hasCompleted || _windowsNativeCheckBox.IsChecked != true)
         {
             return;
@@ -3313,6 +3445,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
             return;
         }
 
+        _openSessionVersion++;
         CancelScan();
         CancelExecution();
         _renderGeneration++;
@@ -3326,6 +3459,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _isOpen = false;
         _isScanning = false;
         _isExecuting = false;
+        _isRestoring = false;
         _hasCompleted = false;
         _showingIgnoredView = false;
         _plan = null;

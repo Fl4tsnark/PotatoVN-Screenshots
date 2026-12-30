@@ -23,12 +23,13 @@ internal readonly record struct ThumbnailLoadResult(
 
 internal static class ThumbnailLoader
 {
-    private const int MaxCacheEntries = 260;
+    private const int MaxCacheEntries = 450;
     private const int DiskCachePruneIntervalWrites = 50;
-    private const int DiskCacheMaxFiles = 600;
-    private const int DiskCacheTargetFiles = 450;
-    private const long DiskCacheMaxBytes = 180L * 1024 * 1024;
-    private const long DiskCacheTargetBytes = 130L * 1024 * 1024;
+    private const int DiskCacheMaxFiles = 1200;
+    private const int DiskCacheTargetFiles = 900;
+    private const long DiskCacheMaxBytes = 260L * 1024 * 1024;
+    private const long DiskCacheTargetBytes = 200L * 1024 * 1024;
+    private static readonly TimeSpan UiDecodeTimeout = TimeSpan.FromSeconds(30);
     private static readonly SemaphoreSlim IoGate = new(3, 3);
     private static readonly SemaphoreSlim UiDecodeGate = new(1, 1);
     private static readonly object CacheLock = new();
@@ -550,6 +551,7 @@ internal static class ThumbnailLoader
         int decodePixelWidth,
         CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (dispatcher is null)
         {
             await YieldToLowPriorityAsync(null).ConfigureAwait(false);
@@ -557,8 +559,20 @@ internal static class ThumbnailLoader
         }
 
         var tcs = new TaskCompletionSource<BitmapImage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration ctr = ct.Register(static state =>
+        {
+            var (completion, token) = ((TaskCompletionSource<BitmapImage>, CancellationToken))state!;
+            completion.TrySetCanceled(token);
+        }, (tcs, ct));
+
         bool enqueued = dispatcher.TryEnqueue(DispatcherQueuePriority.Low, async () =>
         {
+            if (ct.IsCancellationRequested || tcs.Task.IsCompleted)
+            {
+                tcs.TrySetCanceled(ct);
+                return;
+            }
+
             try
             {
                 BitmapImage bitmap = await DecodeCoreAsync(bytes, decodePixelWidth, ct);
@@ -576,18 +590,19 @@ internal static class ThumbnailLoader
 
         if (!enqueued)
         {
+            ct.ThrowIfCancellationRequested();
             await YieldToLowPriorityAsync(null).ConfigureAwait(false);
             return await DecodeCoreAsync(bytes, decodePixelWidth, ct).ConfigureAwait(false);
         }
 
-        return await tcs.Task.ConfigureAwait(false);
+        return await tcs.Task.WaitAsync(UiDecodeTimeout, ct).ConfigureAwait(false);
     }
 
     private static async Task<BitmapImage> DecodeCoreAsync(byte[] bytes, int decodePixelWidth, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         using var mem = new MemoryStream(bytes, writable: false);
-        IRandomAccessStream randomAccessStream = mem.AsRandomAccessStream();
+        using IRandomAccessStream randomAccessStream = mem.AsRandomAccessStream();
         var bitmap = new BitmapImage();
         if (decodePixelWidth > 0)
         {
@@ -595,7 +610,7 @@ internal static class ThumbnailLoader
             bitmap.DecodePixelType = DecodePixelType.Physical;
         }
 
-        await bitmap.SetSourceAsync(randomAccessStream);
+        await bitmap.SetSourceAsync(randomAccessStream).AsTask(ct);
         ct.ThrowIfCancellationRequested();
         return bitmap;
     }

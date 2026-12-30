@@ -70,6 +70,12 @@ internal sealed class AlbumSettings
     [JsonPropertyName("ignoredHistorySha256Prefixes")]
     public List<string> IgnoredHistorySha256Prefixes { get; set; } = new();
 
+    [JsonPropertyName("historyIncludeOtherScreenshots")]
+    public bool HistoryIncludeOtherScreenshots { get; set; }
+
+    [JsonPropertyName("historyPlayDaysOnly")]
+    public bool HistoryPlayDaysOnly { get; set; } = true;
+
     public AlbumSettings()
     {
         ArchiveRoot = ComputeDefaultArchiveRoot();

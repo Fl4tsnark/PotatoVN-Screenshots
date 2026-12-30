@@ -48,6 +48,7 @@ internal sealed class LightboxOverlay : Grid
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _statusCts;
     private long _loadVersion;
+    private long _sessionVersion;
     private bool _actionInProgress;
     private bool _hasMutations;
     private bool _statusIsError;
@@ -368,6 +369,8 @@ internal sealed class LightboxOverlay : Grid
             return;
         }
 
+        _sessionVersion++;
+        CancelLoad();
         _items = items.Select(static record => record.Clone()).ToList();
         _index = Math.Clamp(index, 0, _items.Count - 1);
         _settings = settings;
@@ -389,7 +392,9 @@ internal sealed class LightboxOverlay : Grid
             return;
         }
 
+        _sessionVersion++;
         CancelLoad();
+        _actionInProgress = false;
         _items.Clear();
         _index = -1;
         _image.Source = null;
@@ -571,16 +576,22 @@ internal sealed class LightboxOverlay : Grid
 
     private async void OnFavoriteClick(object sender, RoutedEventArgs e)
     {
-        if (_actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
+        if (!IsOpen || _actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
         {
             return;
         }
 
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
             bool next = !record.IsFavorite;
             (bool ok, string? error) = await archive.SetFavoriteAsync(record.Id, next);
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             if (!ok)
             {
                 string message = error ?? "操作失败";
@@ -591,23 +602,32 @@ internal sealed class LightboxOverlay : Grid
 
             record.IsFavorite = next;
             _hasMutations = true;
-            UpdateChrome(record);
+            if (CurrentRecord is { } activeRecord && string.Equals(activeRecord.Id, record.Id, StringComparison.Ordinal))
+            {
+                UpdateChrome(activeRecord);
+            }
             ShowStatus(next ? "已收藏" : "已取消收藏");
         }
         catch (Exception ex)
         {
-            ShowStatus($"收藏操作失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"收藏操作失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"切换收藏失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 
     private async void OnCopyClick(object sender, RoutedEventArgs e)
     {
-        if (_actionInProgress || CurrentRecord is not { } record)
+        if (!IsOpen || _actionInProgress || CurrentRecord is not { } record)
         {
             return;
         }
@@ -619,56 +639,75 @@ internal sealed class LightboxOverlay : Grid
             return;
         }
 
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
             await CopyImageFileToClipboardAsync(fullPath);
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             ShowStatus("已复制到剪贴板");
         }
         catch (Exception ex)
         {
-            ShowStatus($"复制失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"复制失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"复制图片到剪贴板失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 
     private async void OnReassignClick(object sender, RoutedEventArgs e)
     {
-        if (_actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
+        if (!IsOpen || _actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
         {
             return;
         }
 
-        List<HostGameInfo> games = Plugin.HostApi is { } hostApi
-            ? Plugin.Catalog.Extract(hostApi)
-            : _games.ToList();
-        Guid? currentUuid = Guid.TryParse(record.GameUuid, out Guid parsed) && parsed != Guid.Empty
-            ? parsed
-            : null;
-        GamePickResult? picked = await GamePickerDialog.ShowAsync(
-            "修改归属",
-            games,
-            currentUuid,
-            allowUnclassified: true,
-            _showDialog,
-            allowAllGames: false);
-        if (picked is null || !IsOpen || CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
-        {
-            return;
-        }
-
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
+            List<HostGameInfo> games = Plugin.HostApi is { } hostApi
+                ? Plugin.Catalog.Extract(hostApi)
+                : _games.ToList();
+            Guid? currentUuid = Guid.TryParse(record.GameUuid, out Guid parsed) && parsed != Guid.Empty
+                ? parsed
+                : null;
+            GamePickResult? picked = await GamePickerDialog.ShowAsync(
+                "修改归属",
+                games,
+                currentUuid,
+                allowUnclassified: true,
+                _showDialog,
+                allowAllGames: false);
+            if (picked is null || session != _sessionVersion || !IsOpen ||
+                CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
+            {
+                return;
+            }
+
             string? oldPath = TryGetFullPath(activeRecord);
             (bool ok, string? error) = await archive.ReassignRecordAsync(
                 activeRecord.Id,
                 picked.SelectedGame,
                 _settings);
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             if (!ok)
             {
                 string message = error ?? "操作失败";
@@ -705,60 +744,77 @@ internal sealed class LightboxOverlay : Grid
             }
 
             await LoadCurrentAsync();
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             ShowStatus($"已归属到：{picked.DisplayName}");
         }
         catch (Exception ex)
         {
-            ShowStatus($"修改归属失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"修改归属失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"修改截图归属失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 
     private async void OnNoteClick(object sender, RoutedEventArgs e)
     {
-        if (_actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
+        if (!IsOpen || _actionInProgress || CurrentRecord is not { } record || Plugin.Archive is not { } archive)
         {
             return;
         }
 
-        var noteBox = new TextBox
-        {
-            Text = record.Note ?? string.Empty,
-            PlaceholderText = "写点备注…",
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            Height = 128,
-            Width = 380
-        };
-        var dialog = new ContentDialog
-        {
-            Title = "编辑备注",
-            Content = noteBox,
-            PrimaryButtonText = "保存",
-            SecondaryButtonText = "清空",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary
-        };
-
-        ContentDialogResult result = await _showDialog(dialog);
-        if (result == ContentDialogResult.None || !IsOpen ||
-            CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
-        {
-            return;
-        }
-
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
+            var noteBox = new TextBox
+            {
+                Text = record.Note ?? string.Empty,
+                PlaceholderText = "写点备注…",
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                Height = 128,
+                Width = 380
+            };
+            var dialog = new ContentDialog
+            {
+                Title = "编辑备注",
+                Content = noteBox,
+                PrimaryButtonText = "保存",
+                SecondaryButtonText = "清空",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary
+            };
+
+            ContentDialogResult result = await _showDialog(dialog);
+            if (result == ContentDialogResult.None || session != _sessionVersion || !IsOpen ||
+                CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
+            {
+                return;
+            }
+
             bool ok;
             string? error;
             if (result == ContentDialogResult.Secondary)
             {
                 (ok, error) = await archive.SetNoteAsync(record.Id, null);
+                if (session != _sessionVersion || !IsOpen)
+                {
+                    return;
+                }
+
                 if (!ok)
                 {
                     string message = error ?? "操作失败";
@@ -775,6 +831,11 @@ internal sealed class LightboxOverlay : Grid
             {
                 string text = noteBox.Text ?? string.Empty;
                 (ok, error) = await archive.SetNoteAsync(record.Id, text);
+                if (session != _sessionVersion || !IsOpen)
+                {
+                    return;
+                }
+
                 if (!ok)
                 {
                     string message = error ?? "操作失败";
@@ -792,12 +853,18 @@ internal sealed class LightboxOverlay : Grid
         }
         catch (Exception ex)
         {
-            ShowStatus($"保存备注失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"保存备注失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"更新截图备注失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 
@@ -868,13 +935,15 @@ internal sealed class LightboxOverlay : Grid
             return;
         }
 
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
             string? oldPath = TryGetFullPath(record);
             (bool restored, _, string? error) =
                 await archive.RestoreRecordToSourceAsync(record.Id, _settings, addToIgnoredHistory: true);
-            if (CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
+            if (session != _sessionVersion || !IsOpen ||
+                CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
             {
                 return;
             }
@@ -911,16 +980,27 @@ internal sealed class LightboxOverlay : Grid
 
             _index = Math.Clamp(_index, 0, _items.Count - 1);
             await LoadCurrentAsync();
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             ShowStatus("已移回原目录");
         }
         catch (Exception ex)
         {
-            ShowStatus($"移回原目录失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"移回原目录失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"移回原目录失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 
@@ -931,37 +1011,34 @@ internal sealed class LightboxOverlay : Grid
             return;
         }
 
-        var deleteFileCheck = new CheckBox
-        {
-            Content = "同时删除磁盘上的图片文件",
-            IsChecked = true
-        };
-        var content = new StackPanel { Spacing = 12 };
-        content.Children.Add(new TextBlock
-        {
-            Text = $"确定删除“{record.OriginalFileName}”吗？此操作无法撤销。",
-            TextWrapping = TextWrapping.Wrap
-        });
-        content.Children.Add(deleteFileCheck);
-        var dialog = new ContentDialog
-        {
-            Title = "删除截图",
-            Content = content,
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close
-        };
-
-        ContentDialogResult result = await _showDialog(dialog);
-        if (result != ContentDialogResult.Primary || !IsOpen)
-        {
-            return;
-        }
-
+        long session = _sessionVersion;
         _actionInProgress = true;
         try
         {
-            if (CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
+            var deleteFileCheck = new CheckBox
+            {
+                Content = "同时删除磁盘上的图片文件",
+                IsChecked = true
+            };
+            var content = new StackPanel { Spacing = 12 };
+            content.Children.Add(new TextBlock
+            {
+                Text = $"确定删除“{record.OriginalFileName}”吗？此操作无法撤销。",
+                TextWrapping = TextWrapping.Wrap
+            });
+            content.Children.Add(deleteFileCheck);
+            var dialog = new ContentDialog
+            {
+                Title = "删除截图",
+                Content = content,
+                PrimaryButtonText = "删除",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close
+            };
+
+            ContentDialogResult result = await _showDialog(dialog);
+            if (result != ContentDialogResult.Primary || session != _sessionVersion || !IsOpen ||
+                CurrentRecord is not { } activeRecord || activeRecord.Id != record.Id)
             {
                 return;
             }
@@ -972,6 +1049,11 @@ internal sealed class LightboxOverlay : Grid
                 activeRecord.Id,
                 deletePhysical,
                 _settings);
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             if (!ok)
             {
                 string message = error ?? "操作失败";
@@ -1004,16 +1086,27 @@ internal sealed class LightboxOverlay : Grid
 
             _index = Math.Clamp(_index, 0, _items.Count - 1);
             await LoadCurrentAsync();
+            if (session != _sessionVersion || !IsOpen)
+            {
+                return;
+            }
+
             ShowStatus(deletePhysical ? "已删除截图及文件" : "已从相册移除截图");
         }
         catch (Exception ex)
         {
-            ShowStatus($"删除失败：{ex.Message}", true);
+            if (session == _sessionVersion && IsOpen)
+            {
+                ShowStatus($"删除失败：{ex.Message}", true);
+            }
             _log(InfoBarSeverity.Warning, $"删除截图失败: {ex.Message}");
         }
         finally
         {
-            _actionInProgress = false;
+            if (session == _sessionVersion)
+            {
+                _actionInProgress = false;
+            }
         }
     }
 

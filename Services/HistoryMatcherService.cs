@@ -117,7 +117,7 @@ internal sealed class HistoryMatcherService
 
         plan.TotalMatchedFiles = matchedFiles.Count;
 
-        var indexBySha = new Dictionary<string, ScreenshotRecord>(StringComparer.OrdinalIgnoreCase);
+        var indexBySha = new Dictionary<string, List<ScreenshotRecord>>(StringComparer.OrdinalIgnoreCase);
         var loadedIndex = _store.LoadIndex();
         if (loadedIndex is not null)
         {
@@ -125,7 +125,14 @@ internal sealed class HistoryMatcherService
             {
                 if (record is not null && !string.IsNullOrWhiteSpace(record.Sha256Prefix))
                 {
-                    indexBySha.TryAdd(record.Sha256Prefix.Trim(), record);
+                    string key = record.Sha256Prefix.Trim();
+                    if (!indexBySha.TryGetValue(key, out List<ScreenshotRecord>? bucket))
+                    {
+                        bucket = new List<ScreenshotRecord>();
+                        indexBySha[key] = bucket;
+                    }
+
+                    bucket.Add(record);
                 }
             }
         }
@@ -189,20 +196,27 @@ internal sealed class HistoryMatcherService
             };
 
             ScreenshotRecord? indexedRecord = null;
-            if (!string.IsNullOrWhiteSpace(sha256Prefix))
-            {
-                indexBySha.TryGetValue(sha256Prefix, out indexedRecord);
-            }
-
-            bool isVerifiedDuplicate = indexedRecord is not null &&
+            bool isVerifiedDuplicate = false;
+            if (!string.IsNullOrWhiteSpace(sha256Prefix) &&
                 !ScreenshotArchiveService.IsPathInsideDirectory(path, settings.ArchiveRoot) &&
-                await VerifyArchivedDuplicateAsync(
-                    path,
-                    info.Length,
-                    settings.ArchiveRoot,
-                    indexedRecord.RelativePath,
-                    fullSha256,
-                    ct).ConfigureAwait(false);
+                indexBySha.TryGetValue(sha256Prefix, out List<ScreenshotRecord>? matchingRecords))
+            {
+                foreach (ScreenshotRecord candidate in matchingRecords)
+                {
+                    if (await VerifyArchivedDuplicateAsync(
+                        path,
+                        info.Length,
+                        settings.ArchiveRoot,
+                        candidate.RelativePath,
+                        fullSha256,
+                        ct).ConfigureAwait(false))
+                    {
+                        indexedRecord = candidate;
+                        isVerifiedDuplicate = true;
+                        break;
+                    }
+                }
+            }
             if (isVerifiedDuplicate && indexedRecord is not null)
             {
                 item.AlreadyIndexed = true;
@@ -608,7 +622,7 @@ internal sealed class HistoryMatcherService
             }
             else if (!counted)
             {
-                if (_store.HasSha256Prefix(item.Sha256Prefix))
+                if (_archive.HasLiveArchivedSha256(item.Sha256Prefix, settings.ArchiveRoot))
                 {
                     result.Skipped++;
                 }

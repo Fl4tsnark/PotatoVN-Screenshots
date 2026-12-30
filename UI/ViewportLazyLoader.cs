@@ -9,27 +9,42 @@ namespace PotatoVN.ScreenshotAlbum.UI;
 
 internal sealed class ViewportLazyLoader : IDisposable
 {
-    private const double PreloadAbove = 260;
-    private const double PreloadBelow = 480;
-    private const int IntermediateScrollDebounceMilliseconds = 180;
-    private const int SettledScrollDebounceMilliseconds = 30;
-    private const int FollowUpDebounceMilliseconds = 30;
-    private const int MaxLoadsPerPass = 6;
+    private const double PreloadAbove = 600;
+    private const double PreloadBelow = 1200;
+    private const int IntermediateScrollDebounceMilliseconds = 40;
+    private const int SettledScrollDebounceMilliseconds = 16;
+    private const int FollowUpDebounceMilliseconds = 16;
+    private const int IdlePrewarmDelayMilliseconds = 45;
+    private const int MaxLoadsPerPass = 15;
+    private const int IdlePrewarmBatchSize = 2;
+    private const int IdlePrewarmFastCacheBatch = 24;
     private const int MaxLayoutRetries = 20;
 
     private readonly ScrollViewer _scrollViewer;
     private readonly Func<bool>? _isActive;
+    private readonly bool _enableIdlePrewarm;
+    private readonly int _maxIdlePrewarmCount;
     private readonly List<PendingThumb> _pending = new();
+    private readonly List<PendingThumb> _inFlight = new();
     private CancellationTokenSource? _batchCts;
     private DispatcherQueueTimer? _debounceTimer;
+    private long _batchId;
+    private int _idlePrewarmedCount;
+    private bool _isScrollingIntermediate;
     private bool _checkScheduled;
     private bool _disposed;
     private int _layoutRetryCount;
 
-    public ViewportLazyLoader(ScrollViewer scrollViewer, Func<bool>? isActive = null)
+    public ViewportLazyLoader(
+        ScrollViewer scrollViewer,
+        Func<bool>? isActive = null,
+        bool enableIdlePrewarm = false,
+        int maxIdlePrewarmCount = 420)
     {
         _scrollViewer = scrollViewer ?? throw new ArgumentNullException(nameof(scrollViewer));
         _isActive = isActive;
+        _enableIdlePrewarm = enableIdlePrewarm;
+        _maxIdlePrewarmCount = Math.Max(0, maxIdlePrewarmCount);
         _scrollViewer.ViewChanged += OnViewChanged;
         _scrollViewer.SizeChanged += OnSizeChanged;
     }
@@ -59,7 +74,10 @@ internal sealed class ViewportLazyLoader : IDisposable
         }
 
         CancelBatch();
+        _inFlight.Clear();
         _pending.Clear();
+        _idlePrewarmedCount = 0;
+        _isScrollingIntermediate = false;
         _layoutRetryCount = 0;
         _debounceTimer?.Stop();
         _batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -73,6 +91,8 @@ internal sealed class ViewportLazyLoader : IDisposable
         }
 
         CancelBatch();
+        RequeueInFlight();
+        _isScrollingIntermediate = false;
         _debounceTimer?.Stop();
     }
 
@@ -84,6 +104,8 @@ internal sealed class ViewportLazyLoader : IDisposable
         }
 
         CancelBatch();
+        RequeueInFlight();
+        _isScrollingIntermediate = false;
         _batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _layoutRetryCount = 0;
         Kick();
@@ -118,11 +140,13 @@ internal sealed class ViewportLazyLoader : IDisposable
         }
 
         CancelBatch();
+        _inFlight.Clear();
         _pending.Clear();
     }
 
     private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
+        _isScrollingIntermediate = e.IsIntermediate;
         if (_disposed || !IsActive() || _pending.Count == 0)
         {
             return;
@@ -251,8 +275,15 @@ internal sealed class ViewportLazyLoader : IDisposable
         const double minY = -PreloadAbove;
         double maxY = viewportHeight + PreloadBelow;
         bool needsLayoutRetry = false;
+        bool allowIdlePrewarm = _enableIdlePrewarm &&
+                                !_isScrollingIntermediate &&
+                                _inFlight.Count == 0 &&
+                                _idlePrewarmedCount < _maxIdlePrewarmCount;
         var visibleCandidates = new List<LoadCandidate>(_pending.Count);
         var preloadCandidates = new List<LoadCandidate>(_pending.Count);
+        List<LoadCandidate>? offscreenCandidates = allowIdlePrewarm
+            ? new List<LoadCandidate>(_pending.Count)
+            : null;
 
         for (int index = 0; index < _pending.Count; index++)
         {
@@ -290,9 +321,18 @@ internal sealed class ViewportLazyLoader : IDisposable
                     : -bottom;
                 preloadCandidates.Add(new LoadCandidate(index, top, distance));
             }
+            else if (offscreenCandidates is not null)
+            {
+                double distance = top >= viewportHeight
+                    ? top - viewportHeight
+                    : -bottom;
+                offscreenCandidates.Add(new LoadCandidate(index, top, distance));
+            }
         }
 
-        if (visibleCandidates.Count == 0 && preloadCandidates.Count == 0)
+        if (visibleCandidates.Count == 0 &&
+            preloadCandidates.Count == 0 &&
+            (offscreenCandidates is null || offscreenCandidates.Count == 0))
         {
             if (needsLayoutRetry && _pending.Count > 0)
             {
@@ -310,45 +350,117 @@ internal sealed class ViewportLazyLoader : IDisposable
         preloadCandidates.Sort(static (left, right) => left.Distance.CompareTo(right.Distance));
 
         int capacity = MaxLoadsPerPass;
-        var selected = new List<LoadCandidate>(Math.Min(capacity, visibleCandidates.Count + preloadCandidates.Count));
+        var indicesToRemove = new List<int>();
+        var toLoad = new List<PendingThumb>();
+        int remainingVisibleUncached = 0;
+
+        bool TryHydrateFromCache(PendingThumb pending)
+        {
+            if (pending.DecodePixelWidth > 0 &&
+                ThumbnailLoader.TryGetCachedFast(pending.Path, pending.DecodePixelWidth, out BitmapImage? cached) &&
+                cached is not null)
+            {
+                pending.Image.Source = cached;
+                pending.OnLoaded?.Invoke();
+                pending.Placeholder.Visibility = Visibility.Collapsed;
+                return true;
+            }
+
+            return false;
+        }
+
         foreach (LoadCandidate candidate in visibleCandidates)
         {
-            if (selected.Count >= capacity)
+            PendingThumb pending = _pending[candidate.Index];
+            if (TryHydrateFromCache(pending))
             {
-                break;
+                indicesToRemove.Add(candidate.Index);
+                continue;
             }
 
-            selected.Add(candidate);
+            if (toLoad.Count < capacity)
+            {
+                indicesToRemove.Add(candidate.Index);
+                toLoad.Add(pending);
+            }
+            else
+            {
+                remainingVisibleUncached++;
+            }
         }
 
-        bool visibleDeferred = selected.Count < visibleCandidates.Count;
+        bool visibleDeferred = remainingVisibleUncached > 0;
         foreach (LoadCandidate candidate in preloadCandidates)
         {
-            if (selected.Count >= capacity)
+            PendingThumb pending = _pending[candidate.Index];
+            if (TryHydrateFromCache(pending))
             {
-                break;
+                indicesToRemove.Add(candidate.Index);
+                continue;
             }
 
-            selected.Add(candidate);
+            if (toLoad.Count < capacity)
+            {
+                indicesToRemove.Add(candidate.Index);
+                toLoad.Add(pending);
+            }
         }
 
-        if (selected.Count > 0)
+        bool moreIdlePrewarmPending = false;
+        if (toLoad.Count == 0 &&
+            !visibleDeferred &&
+            offscreenCandidates is { Count: > 0 } &&
+            allowIdlePrewarm)
         {
-            var toLoad = new List<PendingThumb>(selected.Count);
-            foreach (LoadCandidate candidate in selected)
+            offscreenCandidates.Sort(static (left, right) => left.Distance.CompareTo(right.Distance));
+            int fastHydrated = 0;
+            int asyncBudget = Math.Min(IdlePrewarmBatchSize, _maxIdlePrewarmCount - _idlePrewarmedCount);
+            foreach (LoadCandidate candidate in offscreenCandidates)
             {
-                toLoad.Add(_pending[candidate.Index]);
-            }
+                if (fastHydrated >= IdlePrewarmFastCacheBatch)
+                {
+                    moreIdlePrewarmPending = true;
+                    break;
+                }
 
-            selected.Sort(static (left, right) => right.Index.CompareTo(left.Index));
-            foreach (LoadCandidate candidate in selected)
+                PendingThumb pending = _pending[candidate.Index];
+                if (TryHydrateFromCache(pending))
+                {
+                    indicesToRemove.Add(candidate.Index);
+                    fastHydrated++;
+                    continue;
+                }
+
+                if (toLoad.Count < asyncBudget)
+                {
+                    indicesToRemove.Add(candidate.Index);
+                    toLoad.Add(pending);
+                    _idlePrewarmedCount++;
+                }
+                else if (_idlePrewarmedCount < _maxIdlePrewarmCount)
+                {
+                    moreIdlePrewarmPending = true;
+                    break;
+                }
+            }
+        }
+
+        if (indicesToRemove.Count > 0)
+        {
+            indicesToRemove.Sort(static (left, right) => right.CompareTo(left));
+            foreach (int removeIndex in indicesToRemove)
             {
-                _pending.RemoveAt(candidate.Index);
+                _pending.RemoveAt(removeIndex);
             }
+        }
 
+        if (toLoad.Count > 0)
+        {
+            long currentBatchId = _batchId;
             foreach (PendingThumb pending in toLoad)
             {
-                _ = LoadIntoAsync(pending, batch.Token);
+                _inFlight.Add(pending);
+                _ = LoadIntoAsync(pending, batch.Token, currentBatchId);
             }
         }
 
@@ -359,6 +471,10 @@ internal sealed class ViewportLazyLoader : IDisposable
         else if (needsLayoutRetry && _pending.Count > 0)
         {
             ScheduleLayoutRetry();
+        }
+        else if (moreIdlePrewarmPending && toLoad.Count == 0 && _pending.Count > 0)
+        {
+            RestartDebounce(IdlePrewarmDelayMilliseconds);
         }
         else
         {
@@ -377,17 +493,17 @@ internal sealed class ViewportLazyLoader : IDisposable
         RestartDebounce(SettledScrollDebounceMilliseconds);
     }
 
-    private async Task LoadIntoAsync(PendingThumb pending, CancellationToken ct)
+    private async Task LoadIntoAsync(PendingThumb pending, CancellationToken ct, long batchId)
     {
         try
         {
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || batchId != _batchId)
             {
                 return;
             }
 
             ThumbnailLoadResult result = await ThumbnailLoader.LoadWithStatusAsync(pending.Path, pending.DecodePixelWidth, ct);
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || batchId != _batchId || _disposed)
             {
                 return;
             }
@@ -406,20 +522,36 @@ internal sealed class ViewportLazyLoader : IDisposable
                 return;
             }
 
-            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct);
+            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct, batchId);
         }
         catch (OperationCanceledException)
         {
         }
         catch
         {
-            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct);
+            RetryPending(pending, ThumbnailLoadStatus.InvalidImage, ct, batchId);
+        }
+        finally
+        {
+            if (!_disposed && batchId == _batchId)
+            {
+                _inFlight.Remove(pending);
+                if (_inFlight.Count == 0 &&
+                    _pending.Count > 0 &&
+                    _enableIdlePrewarm &&
+                    _idlePrewarmedCount < _maxIdlePrewarmCount &&
+                    !_isScrollingIntermediate &&
+                    IsActive())
+                {
+                    RestartDebounce(IdlePrewarmDelayMilliseconds);
+                }
+            }
         }
     }
 
-    private void RetryPending(PendingThumb pending, ThumbnailLoadStatus failStatus, CancellationToken ct)
+    private void RetryPending(PendingThumb pending, ThumbnailLoadStatus failStatus, CancellationToken ct, long batchId)
     {
-        if (_disposed || ct.IsCancellationRequested)
+        if (_disposed || ct.IsCancellationRequested || batchId != _batchId)
         {
             return;
         }
@@ -434,8 +566,27 @@ internal sealed class ViewportLazyLoader : IDisposable
         Kick();
     }
 
+    private void RequeueInFlight()
+    {
+        if (_inFlight.Count == 0)
+        {
+            return;
+        }
+
+        foreach (PendingThumb pending in _inFlight)
+        {
+            if (pending.Image.Source is null)
+            {
+                _pending.Add(pending);
+            }
+        }
+
+        _inFlight.Clear();
+    }
+
     private void CancelBatch()
     {
+        _batchId++;
         if (_batchCts is null)
         {
             return;

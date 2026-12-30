@@ -62,8 +62,11 @@ public sealed class Plugin : IPlugin, IPluginSetting
 
         try
         {
-            AlbumSettings settings = _store.LoadSettings();
-            _store.SaveSettings(settings);
+            if (!File.Exists(_store.SettingsFilePath))
+            {
+                AlbumSettings settings = _store.LoadSettings();
+                _store.SaveSettings(settings);
+            }
         }
         catch
         {
@@ -114,6 +117,19 @@ public sealed class Plugin : IPlugin, IPluginSetting
         Store.SaveSettings(updated);
         ScreenshotAlbumPage.InvalidateCache();
         Watcher?.Restart();
+    }
+
+    internal static AlbumSettings UpdateSettings(Action<AlbumSettings> mutator, bool restartWatcher = true)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        AlbumSettings updated = Store.UpdateSettings(mutator);
+        ScreenshotAlbumPage.InvalidateCache();
+        if (restartWatcher)
+        {
+            Watcher?.Restart();
+        }
+
+        return updated;
     }
 
     public FrameworkElement CreateSettingUi()
@@ -179,6 +195,7 @@ public sealed class Plugin : IPlugin, IPluginSetting
         IPotatoVnApi? hostApi = _hostApi;
         if (hostApi is not null)
         {
+            var uiTeardownDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
                 hostApi.InvokeOnMainThread(() =>
@@ -193,7 +210,20 @@ public sealed class Plugin : IPlugin, IPluginSetting
                     {
                         // Ignore UI teardown errors during uninstall.
                     }
+                    finally
+                    {
+                        uiTeardownDone.TrySetResult(true);
+                    }
                 });
+
+                try
+                {
+                    await uiTeardownDone.Task.WaitAsync(TimeSpan.FromSeconds(2), cts).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort wait so CleanupOnUninstall runs after UI teardown when main thread is responsive.
+                }
             }
             catch
             {

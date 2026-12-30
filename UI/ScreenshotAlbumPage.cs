@@ -31,6 +31,8 @@ public sealed class ScreenshotAlbumPage : Page
     private static readonly SolidColorBrush WhiteBrush = new(Color.FromArgb(255, 255, 255, 255));
     private static readonly SolidColorBrush GoldBrush = new(Color.FromArgb(255, 251, 191, 36));
     private static readonly SolidColorBrush TileLetterboxBrush = new(Microsoft.UI.Colors.Black);
+    private static readonly SolidColorBrush FavoriteBadgeBrush = new(Color.FromArgb(170, 10, 12, 16));
+    private static readonly SolidColorBrush SelectionUncheckedBrush = new(Color.FromArgb(64, 0, 0, 0));
 
     // Preserved across sidebar tab switches so navigating away and back never resets filter/scroll or stutters.
     private static string _persistedActiveView = "grid";
@@ -44,6 +46,10 @@ public sealed class ScreenshotAlbumPage : Page
     private static Dictionary<Guid, HostGameInfo>? _cachedGamesByUuid;
     private static long _cachedIndexWriteTicks;
     private static bool _cacheValid;
+    private static long _lastMissingCheckUtcTicks;
+    private static long _lastMissingCheckIndexTicks;
+    private static bool _lastMissingArchiveRootMissing;
+    private static List<string>? _lastMissingIdsSnapshot;
 
     private readonly Grid _root;
     private readonly Grid _header;
@@ -94,10 +100,11 @@ public sealed class ScreenshotAlbumPage : Page
     private readonly Button _pageStatusActionButton;
     private readonly ViewportLazyLoader _gridLazyLoader;
     private readonly ViewportLazyLoader _gamesLazyLoader;
-    private readonly LightboxOverlay _lightbox;
-    private readonly HistoryOrganizerOverlay _historyOverlay;
+    private LightboxOverlay? _lightbox;
+    private HistoryOrganizerOverlay? _historyOverlay;
 
     private readonly List<TileRef> _tileRefs = new();
+    private List<GridScrollAnchor>? _preLightboxAnchors;
     private readonly HashSet<string> _selectedRecordIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _missingRecordIds = new(StringComparer.Ordinal);
     private List<ScreenshotRecord> _records = new();
@@ -128,17 +135,22 @@ public sealed class ScreenshotAlbumPage : Page
     private long _gamesRenderVersion;
     private bool _gridDirty = true;
     private bool _gamesDirty = true;
+    private bool _gridBatchIncomplete;
+    private bool _gamesBatchIncomplete;
     private double _gridScrollOffset;
     private double _gamesScrollOffset;
+    private double? _pendingInitialScrollOffset;
     private bool _multiSelectMode;
     private bool _isBatchBusy;
     private bool _isPageLoaded;
+    private bool _hasLoadedOnce;
     private bool _disposed;
     private bool _dialogOpen;
     private bool _refreshPending;
     private bool _updatingToolbar;
     private bool _suppressSearchChange;
     private bool _searchExpanded;
+    private bool _toolbarThemeApplied;
     private ElementTheme _lastAppliedTheme = ElementTheme.Default;
 
     public ScreenshotAlbumPage()
@@ -616,20 +628,12 @@ public sealed class ScreenshotAlbumPage : Page
         _root.Children.Add(_pageStatusToast);
         _gridLazyLoader = new ViewportLazyLoader(
             _scrollViewer,
-            () => string.Equals(_activeView, "grid", StringComparison.Ordinal));
+            () => string.Equals(_activeView, "grid", StringComparison.Ordinal),
+            enableIdlePrewarm: true,
+            maxIdlePrewarmCount: 420);
         _gamesLazyLoader = new ViewportLazyLoader(
             _scrollViewer,
             () => string.Equals(_activeView, "games", StringComparison.Ordinal));
-
-        _lightbox = new LightboxOverlay(ShowDialogGuardedAsync, OnLightboxClosed, Plugin.SafeLog);
-        Grid.SetRowSpan(_lightbox, 2);
-        Canvas.SetZIndex(_lightbox, 100);
-        _root.Children.Add(_lightbox);
-
-        _historyOverlay = new HistoryOrganizerOverlay(ShowDialogGuardedAsync, OnHistoryOrganizerClosed, Plugin.SafeLog);
-        Grid.SetRowSpan(_historyOverlay, 2);
-        Canvas.SetZIndex(_historyOverlay, 101);
-        _root.Children.Add(_historyOverlay);
 
         Content = _root;
 
@@ -638,15 +642,64 @@ public sealed class ScreenshotAlbumPage : Page
         ActualThemeChanged += OnActualThemeChanged;
         PreviewKeyDown += OnPreviewKeyDown;
 
-        UpdateViewToggleStyles();
-        RefreshToolbarTheme();
+        ApplyCurrentTheme();
         RefreshFilterLabels();
         RefreshSelectionToolbar();
+        TryPreRenderFromCache();
+    }
+
+    private LightboxOverlay EnsureLightbox()
+    {
+        if (_lightbox is null)
+        {
+            _lightbox = new LightboxOverlay(ShowDialogGuardedAsync, OnLightboxClosed, Plugin.SafeLog);
+            Grid.SetRowSpan(_lightbox, 2);
+            Canvas.SetZIndex(_lightbox, 100);
+            _root.Children.Add(_lightbox);
+        }
+
+        return _lightbox;
+    }
+
+    private HistoryOrganizerOverlay EnsureHistoryOverlay()
+    {
+        if (_historyOverlay is null)
+        {
+            _historyOverlay = new HistoryOrganizerOverlay(ShowDialogGuardedAsync, OnHistoryOrganizerClosed, Plugin.SafeLog);
+            Grid.SetRowSpan(_historyOverlay, 2);
+            Canvas.SetZIndex(_historyOverlay, 101);
+            _root.Children.Add(_historyOverlay);
+        }
+
+        return _historyOverlay;
+    }
+
+    private void TryPreRenderFromCache()
+    {
+        if (!_cacheValid || ReadIndexWriteTicks() != _cachedIndexWriteTicks)
+        {
+            return;
+        }
+
+        RestorePersistedUiState();
+        ApplyCachedSnapshot();
+        double savedOffset = _persistedScrollOffset;
+        RenderActiveViewCore(
+            resetScroll: false,
+            scrollOffsetOverride: savedOffset,
+            scrollAnchor: null,
+            allowBeforeLoaded: true);
+        if (savedOffset > 0)
+        {
+            _pendingInitialScrollOffset = savedOffset;
+        }
     }
 
     internal static void InvalidateCache()
     {
         _cacheValid = false;
+        _lastMissingCheckUtcTicks = 0;
+        _lastMissingIdsSnapshot = null;
     }
 
     internal static void CloseActiveInstances()
@@ -693,6 +746,9 @@ public sealed class ScreenshotAlbumPage : Page
         _persistedScrollOffset = 0;
         _cachedIndexWriteTicks = 0;
         _cacheValid = false;
+        _lastMissingCheckUtcTicks = 0;
+        _lastMissingCheckIndexTicks = 0;
+        _lastMissingIdsSnapshot = null;
         _cachedRecords = null;
         _cachedGames = null;
         _cachedGamesByUuid = null;
@@ -746,15 +802,15 @@ public sealed class ScreenshotAlbumPage : Page
         if (e.Key == VirtualKey.F &&
             (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down &&
             !_multiSelectMode &&
-            !_lightbox.IsOpen &&
-            !_historyOverlay.IsOpen)
+            _lightbox?.IsOpen != true &&
+            _historyOverlay?.IsOpen != true)
         {
             ExpandSearch(animate: true);
             e.Handled = true;
             return;
         }
 
-        if (e.Key == VirtualKey.F5 && !_lightbox.IsOpen && !_historyOverlay.IsOpen)
+        if (e.Key == VirtualKey.F5 && _lightbox?.IsOpen != true && _historyOverlay?.IsOpen != true)
         {
             RefreshAlbum();
             e.Handled = true;
@@ -763,12 +819,12 @@ public sealed class ScreenshotAlbumPage : Page
 
         if (e.Key == VirtualKey.Escape)
         {
-            if (_lightbox.IsOpen)
+            if (_lightbox?.IsOpen == true)
             {
                 _lightbox.Close();
                 e.Handled = true;
             }
-            else if (_historyOverlay.IsOpen)
+            else if (_historyOverlay?.IsOpen == true)
             {
                 _historyOverlay.CloseFromKeyboard();
                 e.Handled = true;
@@ -782,7 +838,7 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
-        if (!_lightbox.IsOpen || IsKeyboardFocusInTextBox())
+        if (_lightbox?.IsOpen != true || IsKeyboardFocusInTextBox())
         {
             return;
         }
@@ -860,7 +916,14 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         AttachWindowThemeListener();
+        ElementTheme previousTheme = _lastAppliedTheme;
         ApplyCurrentTheme();
+        if (previousTheme != ElementTheme.Default && previousTheme != _lastAppliedTheme)
+        {
+            MarkAllViewsDirty();
+        }
+
+        _hasLoadedOnce = true;
         _isPageLoaded = true;
 
         long currentIndexTicks = ReadIndexWriteTicks();
@@ -878,32 +941,30 @@ public sealed class ScreenshotAlbumPage : Page
                 _gamesViewCts ??= new CancellationTokenSource();
                 _gridLazyLoader.Resume(_gridViewCts.Token);
                 _gamesLazyLoader.Resume(_gamesViewCts.Token);
+                if (_pendingInitialScrollOffset is double initialOffset)
+                {
+                    _pendingInitialScrollOffset = null;
+                    RestoreViewScrollOffset(_activeView, initialOffset, _renderVersion);
+                }
+
                 ScheduleMissingFilesCheck();
                 return;
             }
         }
 
+        _refreshPending = false;
+        _pendingInitialScrollOffset = null;
         if (_cacheValid && indexUnchanged)
         {
             ApplyCachedSnapshot();
+            ScheduleMissingFilesCheck();
         }
         else
         {
             ReloadData();
         }
 
-        ScheduleMissingFilesCheck();
-
-        double savedOffset = _persistedScrollOffset;
-        DispatcherQueue?.TryEnqueue(() =>
-        {
-            if (!_isPageLoaded || _disposed)
-            {
-                return;
-            }
-
-            RenderActiveView(resetScroll: false, scrollOffsetOverride: savedOffset);
-        });
+        RenderActiveView(resetScroll: false, scrollOffsetOverride: _persistedScrollOffset);
     }
 
     private void SavePersistedUiState(double? activeScrollOffset = null)
@@ -912,7 +973,10 @@ public sealed class ScreenshotAlbumPage : Page
         _persistedSelectedGameKey = _selectedGameKey;
         _persistedMediaFilter = _mediaFilter;
         _persistedSearchText = _searchText;
-        double scrollOffset = activeScrollOffset ?? _scrollViewer.VerticalOffset;
+        double scrollOffset = activeScrollOffset ??
+                              (_scrollViewer.Visibility == Visibility.Visible
+                                  ? _scrollViewer.VerticalOffset
+                                  : GetViewScrollOffset(_activeView));
         if (!double.IsNaN(scrollOffset) && scrollOffset >= 0)
         {
             _persistedScrollOffset = scrollOffset;
@@ -1000,14 +1064,23 @@ public sealed class ScreenshotAlbumPage : Page
         {
             _gridLazyLoader.Pause();
             _gamesLazyLoader.Pause();
+            if (_gridBatchIncomplete)
+            {
+                _gridDirty = true;
+            }
+
+            if (_gamesBatchIncomplete)
+            {
+                _gamesDirty = true;
+            }
         }
 
         CancelRefresh();
         CancelSearch();
         CancelMissingFilesCheck();
         HidePageStatus();
-        _lightbox.Close(notifyClosed: false);
-        _historyOverlay.CloseForUninstall();
+        _lightbox?.Close(notifyClosed: false);
+        _historyOverlay?.CloseForUninstall(permanently);
         _header.Visibility = Visibility.Visible;
         _scrollViewer.Visibility = Visibility.Visible;
         lock (ActivePagesLock)
@@ -1075,6 +1148,18 @@ public sealed class ScreenshotAlbumPage : Page
             return _windowRootElement.ActualTheme;
         }
 
+        try
+        {
+            if (Plugin.HostApi?.GetMainWindow()?.Content is FrameworkElement mainRoot &&
+                mainRoot.ActualTheme is ElementTheme.Dark or ElementTheme.Light)
+            {
+                return mainRoot.ActualTheme;
+            }
+        }
+        catch
+        {
+        }
+
         if (ActualTheme is ElementTheme.Dark or ElementTheme.Light)
         {
             return ActualTheme;
@@ -1088,9 +1173,14 @@ public sealed class ScreenshotAlbumPage : Page
     private void ApplyCurrentTheme()
     {
         ElementTheme theme = ResolveCurrentTheme();
+        bool unchanged = _toolbarThemeApplied && _lastAppliedTheme == theme;
         _lastAppliedTheme = theme;
         AlbumTheme.SetCurrentTheme(theme);
-        RefreshToolbarTheme();
+        if (!unchanged)
+        {
+            _toolbarThemeApplied = true;
+            RefreshToolbarTheme();
+        }
     }
 
     private void RefreshToolbarTheme()
@@ -1247,9 +1337,9 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
-        _lightbox.RefreshTheme();
-        _historyOverlay.RefreshTheme();
-        if (_lightbox.IsOpen || _historyOverlay.IsOpen)
+        _lightbox?.RefreshTheme();
+        _historyOverlay?.RefreshTheme();
+        if (_lightbox?.IsOpen == true || _historyOverlay?.IsOpen == true)
         {
             _refreshPending = true;
             return;
@@ -1301,7 +1391,7 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         ReloadData();
-        if (_lightbox.IsOpen || _historyOverlay.IsOpen || _dialogOpen || _isBatchBusy)
+        if (_lightbox?.IsOpen == true || _historyOverlay?.IsOpen == true || _dialogOpen || _isBatchBusy)
         {
             _refreshPending = true;
             return;
@@ -1313,6 +1403,8 @@ public sealed class ScreenshotAlbumPage : Page
 
     private void OnLightboxClosed(bool hasMutations)
     {
+        List<GridScrollAnchor>? preLightboxAnchors = _preLightboxAnchors;
+        _preLightboxAnchors = null;
         _header.Visibility = Visibility.Visible;
         _scrollViewer.Visibility = Visibility.Visible;
         if (!_isPageLoaded || _disposed)
@@ -1334,7 +1426,8 @@ public sealed class ScreenshotAlbumPage : Page
         CancelRefresh();
         _refreshPending = false;
         ReloadData();
-        RenderActiveView(resetScroll: false, scrollOffsetOverride: savedOffset);
+        GridScrollAnchor? resolvedAnchor = ResolveSurvivingGridAnchor(preLightboxAnchors);
+        RenderActiveView(resetScroll: false, scrollOffsetOverride: savedOffset, scrollAnchor: resolvedAnchor);
     }
 
     private void OnHistoryOrganizerClosed(bool refreshAlbum)
@@ -1372,7 +1465,7 @@ public sealed class ScreenshotAlbumPage : Page
 
     private void OpenHistoryOrganizer()
     {
-        if (_lightbox.IsOpen || _dialogOpen || _historyOverlay.IsOpen || _isBatchBusy)
+        if (_lightbox?.IsOpen == true || _dialogOpen || _historyOverlay?.IsOpen == true || _isBatchBusy)
         {
             return;
         }
@@ -1380,7 +1473,7 @@ public sealed class ScreenshotAlbumPage : Page
         HidePageStatus();
         _header.Visibility = Visibility.Collapsed;
         _scrollViewer.Visibility = Visibility.Collapsed;
-        _ = _historyOverlay.OpenAsync();
+        _ = EnsureHistoryOverlay().OpenAsync();
     }
 
     private void ReloadData()
@@ -1452,7 +1545,7 @@ public sealed class ScreenshotAlbumPage : Page
 
         RefreshFilterLabels();
         RefreshSelectionToolbar();
-        ScheduleMissingFilesCheck();
+        ScheduleMissingFilesCheck(force: true);
     }
 
     private static long ReadIndexWriteTicks()
@@ -1744,7 +1837,7 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         if (ct.IsCancellationRequested || !_isPageLoaded || _disposed ||
-            _lightbox.IsOpen || _historyOverlay.IsOpen)
+            _lightbox?.IsOpen == true || _historyOverlay?.IsOpen == true)
         {
             return;
         }
@@ -2035,6 +2128,8 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(selected.Select(static r => r.Id), StringComparer.Ordinal));
         _isBatchBusy = true;
         RefreshSelectionToolbar();
         int succeeded = 0;
@@ -2101,7 +2196,7 @@ public sealed class ScreenshotAlbumPage : Page
         {
             double preservedOffset = _scrollViewer.VerticalOffset;
             ReloadData();
-            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset);
+            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset, scrollAnchor: scrollAnchor);
         }
     }
 
@@ -2120,6 +2215,10 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         bool targetFavorite = !selected.All(static record => record.IsFavorite);
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            !targetFavorite && string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal)
+                ? new HashSet<string>(selected.Select(static r => r.Id), StringComparer.Ordinal)
+                : null);
         _isBatchBusy = true;
         RefreshSelectionToolbar();
         int succeeded = 0;
@@ -2168,7 +2267,7 @@ public sealed class ScreenshotAlbumPage : Page
         {
             double preservedOffset = _scrollViewer.VerticalOffset;
             ReloadData();
-            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset);
+            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset, scrollAnchor: scrollAnchor);
         }
     }
 
@@ -2213,6 +2312,8 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(selected.Select(static r => r.Id), StringComparer.Ordinal));
         bool deletePhysicalFile = deleteFileCheck.IsChecked == true;
         _isBatchBusy = true;
         RefreshSelectionToolbar();
@@ -2269,13 +2370,25 @@ public sealed class ScreenshotAlbumPage : Page
         {
             double preservedOffset = _scrollViewer.VerticalOffset;
             ReloadData();
-            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset);
+            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset, scrollAnchor: scrollAnchor);
         }
     }
 
-    private void RenderActiveView(bool resetScroll, double? scrollOffsetOverride = null)
+    private void RenderActiveView(
+        bool resetScroll,
+        double? scrollOffsetOverride = null,
+        GridScrollAnchor? scrollAnchor = null)
     {
-        if (!_isPageLoaded || _disposed)
+        RenderActiveViewCore(resetScroll, scrollOffsetOverride, scrollAnchor, allowBeforeLoaded: false);
+    }
+
+    private void RenderActiveViewCore(
+        bool resetScroll,
+        double? scrollOffsetOverride,
+        GridScrollAnchor? scrollAnchor,
+        bool allowBeforeLoaded)
+    {
+        if ((!_isPageLoaded && !allowBeforeLoaded) || _disposed)
         {
             return;
         }
@@ -2285,23 +2398,31 @@ public sealed class ScreenshotAlbumPage : Page
         ApplyActiveViewHostVisibility();
         long version = ++_renderVersion;
         double offset = resetScroll ? 0 : scrollOffsetOverride ?? _scrollViewer.VerticalOffset;
+        GridScrollAnchor? effectiveAnchor = !resetScroll && string.Equals(view, "grid", StringComparison.Ordinal)
+            ? scrollAnchor
+            : null;
         SaveViewScrollOffset(view, offset);
         StackPanel host = GetViewHost(view);
         if (IsViewDirty(view) || host.Children.Count == 0)
         {
-            RebuildView(view, resetScroll, offset, version);
+            RebuildView(view, resetScroll, offset, version, effectiveAnchor);
             return;
         }
 
-        if (resetScroll || scrollOffsetOverride.HasValue)
+        if (_isPageLoaded && (resetScroll || scrollOffsetOverride.HasValue || effectiveAnchor is not null))
         {
-            RestoreViewScrollOffset(view, offset, version);
+            RestoreViewScrollOffset(view, offset, version, effectiveAnchor);
         }
 
         UpdateViewStateAfterRender(view);
     }
 
-    private void RebuildView(string view, bool resetScroll, double offset, long version)
+    private void RebuildView(
+        string view,
+        bool resetScroll,
+        double offset,
+        long version,
+        GridScrollAnchor? scrollAnchor = null)
     {
         ApplyActiveViewHostVisibility();
         double targetOffset = resetScroll ? 0 : offset;
@@ -2313,11 +2434,15 @@ public sealed class ScreenshotAlbumPage : Page
         else
         {
             ResetGridViewLoads();
-            RenderGrid(targetOffset);
+            RenderGrid(targetOffset, scrollAnchor);
         }
 
         SetViewDirty(view, false);
-        RestoreViewScrollOffset(view, targetOffset, version);
+        if (_isPageLoaded)
+        {
+            RestoreViewScrollOffset(view, targetOffset, version, scrollAnchor);
+        }
+
         UpdateViewStateAfterRender(view);
     }
 
@@ -2340,7 +2465,10 @@ public sealed class ScreenshotAlbumPage : Page
 
         RefreshFilterLabels();
         RefreshSelectionToolbar();
-        GetLazyLoader(view).Kick();
+        if (_isPageLoaded)
+        {
+            GetLazyLoader(view).Kick();
+        }
     }
 
     private void MarkAllViewsDirty()
@@ -2408,12 +2536,268 @@ public sealed class ScreenshotAlbumPage : Page
         }
     }
 
-    private void RestoreViewScrollOffset(string view, double offset, long version)
+    private GridScrollAnchor? CaptureGridScrollAnchor(ISet<string>? excludedRecordIds = null)
+    {
+        if (!string.Equals(_activeView, "grid", StringComparison.Ordinal) || _tileRefs.Count == 0)
+        {
+            return null;
+        }
+
+        double currentOffset = _scrollViewer.VerticalOffset;
+        if (!double.IsFinite(currentOffset) || currentOffset <= 0)
+        {
+            return null;
+        }
+
+        double viewportHeight = _scrollViewer.ViewportHeight;
+        if (double.IsNaN(viewportHeight) || viewportHeight <= 0)
+        {
+            viewportHeight = _scrollViewer.ActualHeight;
+        }
+
+        if (double.IsNaN(viewportHeight) || viewportHeight <= 0)
+        {
+            return null;
+        }
+
+        TileRef? bestVisible = null;
+        double bestVisibleTop = double.PositiveInfinity;
+        TileRef? firstBelow = null;
+        double firstBelowTop = double.PositiveInfinity;
+        TileRef? lastAbove = null;
+        double lastAboveBottom = double.NegativeInfinity;
+
+        foreach (TileRef tile in _tileRefs)
+        {
+            if (excludedRecordIds is not null && excludedRecordIds.Contains(tile.RecordId))
+            {
+                continue;
+            }
+
+            double top;
+            double height;
+            try
+            {
+                GeneralTransform transform = tile.Container.TransformToVisual(_scrollViewer);
+                Windows.Foundation.Point origin = transform.TransformPoint(new Windows.Foundation.Point(0, 0));
+                top = origin.Y;
+                height = tile.Container.ActualHeight;
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (!double.IsFinite(top) || !double.IsFinite(height) || height <= 0)
+            {
+                continue;
+            }
+
+            double bottom = top + height;
+            if (bottom > 0 && top < viewportHeight)
+            {
+                if (top < bestVisibleTop)
+                {
+                    bestVisible = tile;
+                    bestVisibleTop = top;
+                }
+            }
+            else if (top >= viewportHeight)
+            {
+                if (top < firstBelowTop)
+                {
+                    firstBelow = tile;
+                    firstBelowTop = top;
+                }
+            }
+            else if (bottom <= 0)
+            {
+                if (bottom > lastAboveBottom)
+                {
+                    lastAbove = tile;
+                    lastAboveBottom = bottom;
+                }
+            }
+        }
+
+        if (bestVisible is not null)
+        {
+            return new GridScrollAnchor(bestVisible.RecordId, bestVisibleTop, currentOffset);
+        }
+
+        if (firstBelow is not null)
+        {
+            return new GridScrollAnchor(firstBelow.RecordId, 12d, currentOffset);
+        }
+
+        if (lastAbove is not null)
+        {
+            return new GridScrollAnchor(lastAbove.RecordId, 12d, currentOffset);
+        }
+
+        return null;
+    }
+
+    private List<GridScrollAnchor>? CaptureVisibleGridAnchors()
+    {
+        if (!string.Equals(_activeView, "grid", StringComparison.Ordinal) || _tileRefs.Count == 0)
+        {
+            return null;
+        }
+
+        double currentOffset = _scrollViewer.VerticalOffset;
+        if (!double.IsFinite(currentOffset) || currentOffset <= 0)
+        {
+            return null;
+        }
+
+        double viewportHeight = _scrollViewer.ViewportHeight;
+        if (double.IsNaN(viewportHeight) || viewportHeight <= 0)
+        {
+            viewportHeight = _scrollViewer.ActualHeight;
+        }
+
+        if (double.IsNaN(viewportHeight) || viewportHeight <= 0)
+        {
+            return null;
+        }
+
+        var visible = new List<(GridScrollAnchor Anchor, double Top)>();
+        TileRef? firstBelow = null;
+        double firstBelowTop = double.PositiveInfinity;
+        TileRef? lastAbove = null;
+        double lastAboveBottom = double.NegativeInfinity;
+
+        foreach (TileRef tile in _tileRefs)
+        {
+            double top;
+            double height;
+            try
+            {
+                GeneralTransform transform = tile.Container.TransformToVisual(_scrollViewer);
+                Windows.Foundation.Point origin = transform.TransformPoint(new Windows.Foundation.Point(0, 0));
+                top = origin.Y;
+                height = tile.Container.ActualHeight;
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (!double.IsFinite(top) || !double.IsFinite(height) || height <= 0)
+            {
+                continue;
+            }
+
+            double bottom = top + height;
+            if (bottom > 0 && top < viewportHeight)
+            {
+                visible.Add((new GridScrollAnchor(tile.RecordId, top, currentOffset), top));
+            }
+            else if (top >= viewportHeight)
+            {
+                if (top < firstBelowTop)
+                {
+                    firstBelow = tile;
+                    firstBelowTop = top;
+                }
+            }
+            else if (bottom <= 0)
+            {
+                if (bottom > lastAboveBottom)
+                {
+                    lastAbove = tile;
+                    lastAboveBottom = bottom;
+                }
+            }
+        }
+
+        visible.Sort(static (left, right) => left.Top.CompareTo(right.Top));
+        var anchors = new List<GridScrollAnchor>(visible.Count + 2);
+        foreach ((GridScrollAnchor anchor, _) in visible)
+        {
+            anchors.Add(anchor);
+        }
+
+        if (firstBelow is not null)
+        {
+            anchors.Add(new GridScrollAnchor(firstBelow.RecordId, 12d, currentOffset));
+        }
+
+        if (lastAbove is not null)
+        {
+            anchors.Add(new GridScrollAnchor(lastAbove.RecordId, 12d, currentOffset));
+        }
+
+        return anchors.Count > 0 ? anchors : null;
+    }
+
+    private GridScrollAnchor? ResolveSurvivingGridAnchor(List<GridScrollAnchor>? candidates)
+    {
+        if (candidates is null || candidates.Count == 0 || !string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        List<ScreenshotRecord> visible = GetFilteredRecords(applyGameFilter: true);
+        if (visible.Count == 0)
+        {
+            return null;
+        }
+
+        var survivingIds = new HashSet<string>(visible.Select(static r => r.Id), StringComparer.Ordinal);
+        foreach (GridScrollAnchor candidate in candidates)
+        {
+            if (survivingIds.Contains(candidate.RecordId))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryComputeAnchoredOffset(GridScrollAnchor anchor, out double anchoredOffset)
+    {
+        anchoredOffset = 0;
+        TileRef? tile = _tileRefs.FirstOrDefault(candidate =>
+            string.Equals(candidate.RecordId, anchor.RecordId, StringComparison.Ordinal));
+        if (tile is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            _scrollViewer.UpdateLayout();
+            GeneralTransform transform = tile.Container.TransformToVisual(_scrollViewer);
+            Windows.Foundation.Point origin = transform.TransformPoint(new Windows.Foundation.Point(0, 0));
+            if (!double.IsFinite(origin.Y))
+            {
+                return false;
+            }
+
+            double currentOffset = double.IsFinite(_scrollViewer.VerticalOffset) ? _scrollViewer.VerticalOffset : 0;
+            double desired = currentOffset + origin.Y - anchor.ViewportY;
+            anchoredOffset = double.IsFinite(desired) && desired > 0 ? desired : 0;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void RestoreViewScrollOffset(
+        string view,
+        double offset,
+        long version,
+        GridScrollAnchor? scrollAnchor = null)
     {
         double targetOffset = double.IsFinite(offset) && offset > 0 ? offset : 0;
         SaveViewScrollOffset(view, targetOffset);
         DispatcherQueue? dispatcher = DispatcherQueue;
-        if (targetOffset <= 0)
+        if (scrollAnchor is null && targetOffset <= 0)
         {
             _scrollViewer.ChangeView(null, 0, null, true);
             dispatcher?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
@@ -2442,7 +2826,14 @@ public sealed class ScreenshotAlbumPage : Page
                 return;
             }
 
-            if (targetOffset > 0 && _scrollViewer.ScrollableHeight < targetOffset)
+            double desiredOffset = targetOffset;
+            if (scrollAnchor is not null &&
+                string.Equals(view, "grid", StringComparison.Ordinal) &&
+                TryComputeAnchoredOffset(scrollAnchor, out double anchoredOffset))
+            {
+                desiredOffset = anchoredOffset;
+            }
+            else if (desiredOffset > 0 && _scrollViewer.ScrollableHeight < desiredOffset)
             {
                 try
                 {
@@ -2455,11 +2846,16 @@ public sealed class ScreenshotAlbumPage : Page
 
             double scrollableHeight = _scrollViewer.ScrollableHeight;
             double clamped = double.IsFinite(scrollableHeight) && scrollableHeight > 0
-                ? Math.Min(targetOffset, scrollableHeight)
+                ? Math.Min(desiredOffset, scrollableHeight)
                 : 0;
             _scrollViewer.ChangeView(null, clamped, null, true);
             SaveViewScrollOffset(view, clamped);
             GetLazyLoader(view).Kick();
+        }
+
+        if ((scrollAnchor is not null || targetOffset > 0) && _isPageLoaded)
+        {
+            ApplyScroll();
         }
 
         if (dispatcher is null)
@@ -2467,8 +2863,13 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
-        dispatcher.TryEnqueue(DispatcherQueuePriority.Normal, ApplyScroll);
-        dispatcher.TryEnqueue(DispatcherQueuePriority.Low, ApplyScroll);
+        if (scrollAnchor is not null ||
+            _scrollViewer.ScrollableHeight < targetOffset ||
+            Math.Abs(_scrollViewer.VerticalOffset - targetOffset) > 1)
+        {
+            dispatcher.TryEnqueue(DispatcherQueuePriority.Normal, ApplyScroll);
+            dispatcher.TryEnqueue(DispatcherQueuePriority.Low, ApplyScroll);
+        }
     }
 
     private bool HasActiveViewContent() => GetViewHost(_activeView).Children.Count > 0;
@@ -2502,14 +2903,15 @@ public sealed class ScreenshotAlbumPage : Page
         return scoped.Where(MatchesSearch).ToList();
     }
 
-    private void RenderGrid(double targetScrollOffset = 0)
+    private void RenderGrid(double targetScrollOffset = 0, GridScrollAnchor? scrollAnchor = null)
     {
-        const int defaultInitialTileCount = 18;
+        const int defaultInitialTileCount = 20;
         const int tileBatchSize = 24;
 
         _gridViewHost.Children.Clear();
         _tileRefs.Clear();
         _visibleGridRecords.Clear();
+        _gridBatchIncomplete = false;
         long gridBuildVersion = ++_gridRenderVersion;
 
         if (_records.Count == 0)
@@ -2528,6 +2930,7 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridTilePalette palette = CreateGridTilePalette();
         var grid = new ResponsiveGridPanel
         {
             MinColumns = 3,
@@ -2551,10 +2954,22 @@ public sealed class ScreenshotAlbumPage : Page
                 visible.Count);
         }
 
+        if (scrollAnchor is not null)
+        {
+            int anchorIndex = visible.FindIndex(r =>
+                string.Equals(r.Id, scrollAnchor.RecordId, StringComparison.Ordinal));
+            if (anchorIndex >= 0)
+            {
+                initialTileCount = Math.Max(
+                    initialTileCount,
+                    Math.Min(visible.Count, anchorIndex + 20));
+            }
+        }
+
         int nextIndex = Math.Min(initialTileCount, visible.Count);
         for (int index = 0; index < nextIndex; index++)
         {
-            grid.Children.Add(BuildScreenshotTile(visible, index));
+            grid.Children.Add(BuildScreenshotTile(visible, index, palette));
         }
 
         _gridViewHost.Children.Add(grid);
@@ -2565,9 +2980,10 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         _gridDirty = false;
+        _gridBatchIncomplete = true;
         void AppendGridBatch()
         {
-            if (_disposed || gridBuildVersion != _gridRenderVersion || _gridDirty)
+            if (_disposed || gridBuildVersion != _gridRenderVersion || _gridDirty || (_hasLoadedOnce && !_isPageLoaded))
             {
                 return;
             }
@@ -2575,19 +2991,27 @@ public sealed class ScreenshotAlbumPage : Page
             int endIndex = Math.Min(nextIndex + tileBatchSize, visible.Count);
             for (; nextIndex < endIndex; nextIndex++)
             {
-                grid.Children.Add(BuildScreenshotTile(visible, nextIndex));
+                grid.Children.Add(BuildScreenshotTile(visible, nextIndex, palette));
             }
 
-            _gridLazyLoader.Kick();
+            if (_isPageLoaded)
+            {
+                _gridLazyLoader.Kick();
+            }
+
             if (nextIndex < visible.Count)
             {
                 ScheduleGridBatch();
+            }
+            else
+            {
+                _gridBatchIncomplete = false;
             }
         }
 
         void ScheduleGridBatch()
         {
-            DispatcherQueue? dispatcher = DispatcherQueue;
+            DispatcherQueue? dispatcher = DispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
             if (dispatcher is null || !dispatcher.TryEnqueue(DispatcherQueuePriority.Low, AppendGridBatch))
             {
                 AppendGridBatch();
@@ -2603,6 +3027,7 @@ public sealed class ScreenshotAlbumPage : Page
         const int gameBatchSize = 12;
 
         _gamesViewHost.Children.Clear();
+        _gamesBatchIncomplete = false;
         long gamesBuildVersion = ++_gamesRenderVersion;
         if (_records.Count == 0)
         {
@@ -2674,9 +3099,10 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        _gamesBatchIncomplete = true;
         void AppendGameBatch()
         {
-            if (_disposed || gamesBuildVersion != _gamesRenderVersion)
+            if (_disposed || gamesBuildVersion != _gamesRenderVersion || (_hasLoadedOnce && !_isPageLoaded))
             {
                 return;
             }
@@ -2687,16 +3113,24 @@ public sealed class ScreenshotAlbumPage : Page
                 grid.Children.Add(BuildGameCard(groups[nextIndex]));
             }
 
-            _gamesLazyLoader.Kick();
+            if (_isPageLoaded)
+            {
+                _gamesLazyLoader.Kick();
+            }
+
             if (nextIndex < groups.Count)
             {
                 ScheduleGameBatch();
+            }
+            else
+            {
+                _gamesBatchIncomplete = false;
             }
         }
 
         void ScheduleGameBatch()
         {
-            DispatcherQueue? dispatcher = DispatcherQueue;
+            DispatcherQueue? dispatcher = DispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
             if (dispatcher is null || !dispatcher.TryEnqueue(DispatcherQueuePriority.Low, AppendGameBatch))
             {
                 AppendGameBatch();
@@ -2706,21 +3140,38 @@ public sealed class ScreenshotAlbumPage : Page
         ScheduleGameBatch();
     }
 
-    private FrameworkElement BuildScreenshotTile(IReadOnlyList<ScreenshotRecord> contextRecords, int index)
+    private static GridTilePalette CreateGridTilePalette()
+    {
+        bool lightTheme = AlbumTheme.CurrentTheme == ElementTheme.Light;
+        return new GridTilePalette(
+            Surface: AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            Stroke: AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            HoverStroke: AlbumTheme.AccentBrushWithOpacity(0.65),
+            Muted: AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+            AccentFill: AlbumTheme.GetBrush(null, AlbumTheme.AccentFill),
+            TextOnAccent: AlbumTheme.GetBrush(null, AlbumTheme.TextOnAccent),
+            ControlStrongStroke: AlbumTheme.GetBrush(null, AlbumTheme.ControlStrongStroke),
+            HoverBackdrop: new SolidColorBrush(lightTheme
+                ? Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0xE4, 0x1C, 0x21, 0x2B)),
+            HoverBorder: new SolidColorBrush(lightTheme
+                ? Color.FromArgb(0x1A, 0x00, 0x00, 0x00)
+                : Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF)));
+    }
+
+    private FrameworkElement BuildScreenshotTile(
+        IReadOnlyList<ScreenshotRecord> contextRecords,
+        int index,
+        GridTilePalette palette)
     {
         ScreenshotRecord record = contextRecords[index];
         bool selected = _multiSelectMode && _selectedRecordIds.Contains(record.Id);
-        HostGameInfo? game = ResolveGameInfo(record);
-        string? hoverCoverPath = game?.CoverImagePath;
+        string? fullPath = TryGetFullPath(record);
+        BitmapImage? cachedBitmap = null;
+        bool hasCachedThumb = !string.IsNullOrWhiteSpace(fullPath) &&
+                              ThumbnailLoader.TryGetCachedFast(fullPath!, 720, out cachedBitmap) &&
+                              cachedBitmap is not null;
 
-        var placeholder = new FontIcon
-        {
-            Glyph = "\uE7FC",
-            FontSize = 22,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
         var image = new Image
         {
             Stretch = Stretch.Uniform,
@@ -2731,17 +3182,35 @@ public sealed class ScreenshotAlbumPage : Page
 
         var layers = new Grid
         {
-            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            Background = hasCachedThumb ? TileLetterboxBrush : palette.Surface,
             CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius)
         };
-        layers.Children.Add(placeholder);
+
+        FontIcon? placeholder = null;
+        if (hasCachedThumb)
+        {
+            image.Source = cachedBitmap;
+        }
+        else
+        {
+            placeholder = new FontIcon
+            {
+                Glyph = "\uE7FC",
+                FontSize = 22,
+                Foreground = palette.Muted,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            layers.Children.Add(placeholder);
+        }
+
         layers.Children.Add(image);
 
         if (record.IsFavorite)
         {
             layers.Children.Add(new Border
             {
-                Background = new SolidColorBrush(Color.FromArgb(170, 10, 12, 16)),
+                Background = FavoriteBadgeBrush,
                 CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
                 Padding = new Thickness(5, 3, 5, 3),
                 HorizontalAlignment = HorizontalAlignment.Right,
@@ -2757,165 +3226,52 @@ public sealed class ScreenshotAlbumPage : Page
             });
         }
 
-        var coverPlaceholder = new FontIcon
-        {
-            Glyph = "\uE7FC",
-            FontSize = 10,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var coverImage = new Image
-        {
-            Width = 20,
-            Height = 20,
-            Stretch = Stretch.UniformToFill,
-            Visibility = Visibility.Visible
-        };
-        var coverHost = new Grid
-        {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
-            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface)
-        };
-        coverHost.Children.Add(coverPlaceholder);
-        coverHost.Children.Add(coverImage);
-        var coverBorder = new Border
-        {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
-            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
-            BorderThickness = new Thickness(1),
-            Child = coverHost,
-            IsHitTestVisible = false
-        };
-
-        var hoverName = new TextBlock
-        {
-            Text = ResolveGameName(record),
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            TextWrapping = TextWrapping.NoWrap,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var hoverTopRow = new Grid { ColumnSpacing = 6 };
-        hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        Grid.SetColumn(coverBorder, 0);
-        Grid.SetColumn(hoverName, 1);
-        hoverTopRow.Children.Add(coverBorder);
-        hoverTopRow.Children.Add(hoverName);
-
-        var hoverStack = new StackPanel { Spacing = 2 };
-        hoverStack.Children.Add(hoverTopRow);
-        hoverStack.Children.Add(new TextBlock
-        {
-            Text = "截图",
-            FontSize = 11,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
-            TextWrapping = TextWrapping.NoWrap
-        });
-        hoverStack.Children.Add(new TextBlock
-        {
-            Text = AlbumTheme.FormatRelativeTime(record.CapturedAt),
-            FontSize = 11,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
-            TextWrapping = TextWrapping.NoWrap
-        });
-
-        bool lightTheme = AlbumTheme.CurrentTheme == ElementTheme.Light;
-        Color hoverBackdrop = lightTheme
-            ? Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)
-            : Color.FromArgb(0xE4, 0x1C, 0x21, 0x2B);
-        Color hoverBorderColor = lightTheme
-            ? Color.FromArgb(0x1A, 0x00, 0x00, 0x00)
-            : Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
-        var hoverCard = new Border
-        {
-            Background = new SolidColorBrush(hoverBackdrop),
-            BorderBrush = new SolidColorBrush(hoverBorderColor),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
-            Padding = new Thickness(10, 8, 12, 8),
-            Margin = new Thickness(10, 0, 10, 10),
-            MaxWidth = 220,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Visibility = Visibility.Collapsed,
-            IsHitTestVisible = false,
-            Child = hoverStack
-        };
-        layers.Children.Add(hoverCard);
-
         var selectionBorder = new Border
         {
             CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
-            Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface),
+            Background = palette.Surface,
             BorderThickness = new Thickness(1),
-            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.Stroke),
+            BorderBrush = palette.Stroke,
             Child = layers
         };
-        var selectionRing = new Border
-        {
-            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
-            BorderThickness = new Thickness(2),
-            BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill),
-            Background = null,
-            IsHitTestVisible = false,
-            Visibility = Visibility.Collapsed
-        };
-        var selectionCheck = new FontIcon
-        {
-            Glyph = "\uE73E",
-            FontSize = 12,
-            Foreground = AlbumTheme.GetBrush(null, AlbumTheme.TextOnAccent),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var selectionIndicator = new Border
-        {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(4),
-            BorderThickness = new Thickness(1),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(8, 8, 0, 0),
-            Visibility = _multiSelectMode ? Visibility.Visible : Visibility.Collapsed,
-            IsHitTestVisible = false,
-            Child = selectionCheck
-        };
-        ApplyTileSelectionVisual(selectionRing, selectionIndicator, selectionCheck, selected);
-        var overlay = new Grid();
-        overlay.Children.Add(selectionBorder);
-        overlay.Children.Add(selectionRing);
-        overlay.Children.Add(selectionIndicator);
 
-        var button = new Button
+        var overlay = new Grid
         {
-            Content = overlay,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Stretch
+            VerticalAlignment = VerticalAlignment.Stretch
         };
-        AlbumTheme.BareButton(button, AlbumTheme.CardCornerRadius);
-        var flyout = new MenuFlyout();
-        flyout.Opening += (_, _) =>
+        overlay.Children.Add(selectionBorder);
+
+        var tileRef = new TileRef(record.Id, overlay, overlay);
+        if (_multiSelectMode)
         {
-            if (flyout.Items.Count == 0)
+            EnsureTileSelectionVisuals(tileRef, palette);
+            tileRef.Indicator!.Visibility = Visibility.Visible;
+            ApplyTileSelectionVisual(tileRef.SelectionRing!, tileRef.Indicator!, tileRef.Check!, selected, palette);
+        }
+
+        _tileRefs.Add(tileRef);
+
+        MenuFlyout? flyout = null;
+        overlay.ContextRequested += (_, args) =>
+        {
+            if (flyout is null)
             {
+                flyout = new MenuFlyout();
                 PopulateScreenshotContextFlyout(flyout, contextRecords, index, record);
             }
-        };
-        button.ContextFlyout = flyout;
 
-        _tileRefs.Add(new TileRef(record.Id, selectionRing, selectionIndicator, selectionCheck));
-        button.Click += (_, _) =>
+            var options = new FlyoutShowOptions();
+            if (args.TryGetPosition(overlay, out Windows.Foundation.Point pt))
+            {
+                options.Position = pt;
+            }
+
+            flyout.ShowAt(overlay, options);
+            args.Handled = true;
+        };
+
+        overlay.Tapped += (_, _) =>
         {
             if (_multiSelectMode)
             {
@@ -2925,7 +3281,9 @@ public sealed class ScreenshotAlbumPage : Page
                 }
 
                 bool nextSelected = _selectedRecordIds.Contains(record.Id);
-                ApplyTileSelectionVisual(selectionRing, selectionIndicator, selectionCheck, nextSelected);
+                EnsureTileSelectionVisuals(tileRef, palette);
+                tileRef.Indicator!.Visibility = Visibility.Visible;
+                ApplyTileSelectionVisual(tileRef.SelectionRing!, tileRef.Indicator!, tileRef.Check!, nextSelected, palette);
                 RefreshSelectionToolbar();
                 return;
             }
@@ -2936,35 +3294,133 @@ public sealed class ScreenshotAlbumPage : Page
             }
         };
 
+        Border? hoverCard = null;
         bool coverLoadRequested = false;
-        Brush normalStroke = AlbumTheme.GetBrush(null, AlbumTheme.Stroke);
-        Brush hoverStroke = AlbumTheme.AccentBrushWithOpacity(0.65);
-        button.PointerEntered += (_, _) =>
+        overlay.PointerEntered += (_, _) =>
         {
-            hoverCard.Visibility = Visibility.Visible;
+            if (hoverCard is null)
+            {
+                HostGameInfo? game = ResolveGameInfo(record);
+                string? hoverCoverPath = game?.CoverImagePath;
+
+                var coverPlaceholder = new FontIcon
+                {
+                    Glyph = "\uE7FC",
+                    FontSize = 10,
+                    Foreground = palette.Muted,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var coverImage = new Image
+                {
+                    Width = 20,
+                    Height = 20,
+                    Stretch = Stretch.UniformToFill,
+                    Visibility = Visibility.Visible
+                };
+                var coverHost = new Grid
+                {
+                    Width = 20,
+                    Height = 20,
+                    CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+                    Background = palette.Surface
+                };
+                coverHost.Children.Add(coverPlaceholder);
+                coverHost.Children.Add(coverImage);
+                var coverBorder = new Border
+                {
+                    Width = 20,
+                    Height = 20,
+                    CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+                    BorderBrush = palette.Stroke,
+                    BorderThickness = new Thickness(1),
+                    Child = coverHost,
+                    IsHitTestVisible = false
+                };
+
+                var hoverName = new TextBlock
+                {
+                    Text = ResolveGameName(record),
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Primary),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    TextWrapping = TextWrapping.NoWrap,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var hoverTopRow = new Grid { ColumnSpacing = 6 };
+                hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                hoverTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                Grid.SetColumn(coverBorder, 0);
+                Grid.SetColumn(hoverName, 1);
+                hoverTopRow.Children.Add(coverBorder);
+                hoverTopRow.Children.Add(hoverName);
+
+                var hoverStack = new StackPanel { Spacing = 2 };
+                hoverStack.Children.Add(hoverTopRow);
+                hoverStack.Children.Add(new TextBlock
+                {
+                    Text = "截图",
+                    FontSize = 11,
+                    Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
+                    TextWrapping = TextWrapping.NoWrap
+                });
+                hoverStack.Children.Add(new TextBlock
+                {
+                    Text = AlbumTheme.FormatRelativeTime(record.CapturedAt),
+                    FontSize = 11,
+                    Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Secondary),
+                    TextWrapping = TextWrapping.NoWrap
+                });
+
+                hoverCard = new Border
+                {
+                    Background = palette.HoverBackdrop,
+                    BorderBrush = palette.HoverBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+                    Padding = new Thickness(10, 8, 12, 8),
+                    Margin = new Thickness(10, 0, 10, 10),
+                    MaxWidth = 220,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Visibility = Visibility.Visible,
+                    IsHitTestVisible = false,
+                    Child = hoverStack
+                };
+                layers.Children.Add(hoverCard);
+
+                if (!coverLoadRequested && !string.IsNullOrWhiteSpace(hoverCoverPath))
+                {
+                    coverLoadRequested = true;
+                    _ = LoadHoverCoverAsync(
+                        coverImage,
+                        coverPlaceholder,
+                        hoverCoverPath!,
+                        _gridViewCts?.Token ?? CancellationToken.None);
+                }
+            }
+            else
+            {
+                hoverCard.Visibility = Visibility.Visible;
+            }
+
             bool isSelected = _multiSelectMode && _selectedRecordIds.Contains(record.Id);
             if (!isSelected)
             {
-                selectionBorder.BorderBrush = hoverStroke;
-            }
-
-            if (!coverLoadRequested && !string.IsNullOrWhiteSpace(hoverCoverPath))
-            {
-                coverLoadRequested = true;
-                _ = LoadHoverCoverAsync(
-                    coverImage,
-                    coverPlaceholder,
-                    hoverCoverPath!,
-                    _gridViewCts?.Token ?? CancellationToken.None);
+                selectionBorder.BorderBrush = palette.HoverStroke;
             }
         };
-        button.PointerExited += (_, _) =>
+        overlay.PointerExited += (_, _) =>
         {
-            hoverCard.Visibility = Visibility.Collapsed;
-            selectionBorder.BorderBrush = normalStroke;
+            if (hoverCard is not null)
+            {
+                hoverCard.Visibility = Visibility.Collapsed;
+            }
+
+            selectionBorder.BorderBrush = palette.Stroke;
         };
 
-        string? fullPath = TryGetFullPath(record);
         void ShowTileLoadError(ThumbnailLoadStatus status)
         {
             if (_disposed)
@@ -2972,8 +3428,12 @@ public sealed class ScreenshotAlbumPage : Page
                 return;
             }
 
-            layers.Background = AlbumTheme.GetBrush(null, AlbumTheme.Surface);
-            placeholder.Visibility = Visibility.Collapsed;
+            layers.Background = palette.Surface;
+            if (placeholder is not null)
+            {
+                placeholder.Visibility = Visibility.Collapsed;
+            }
+
             image.Visibility = Visibility.Collapsed;
             if (layers.Tag is bool hasErrorState && hasErrorState)
             {
@@ -3015,13 +3475,13 @@ public sealed class ScreenshotAlbumPage : Page
             {
                 Text = isMissing ? "右键可删除失效记录" : "无法解码此图片",
                 FontSize = 11,
-                Foreground = AlbumTheme.GetBrush(null, AlbumTheme.Muted),
+                Foreground = palette.Muted,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 TextWrapping = TextWrapping.NoWrap
             });
 
-            int hoverIndex = layers.Children.IndexOf(hoverCard);
+            int hoverIndex = hoverCard is not null ? layers.Children.IndexOf(hoverCard) : -1;
             if (hoverIndex >= 0)
             {
                 layers.Children.Insert(hoverIndex, errorStack);
@@ -3036,25 +3496,19 @@ public sealed class ScreenshotAlbumPage : Page
         {
             ShowTileLoadError(ThumbnailLoadStatus.Missing);
         }
-        else if (ThumbnailLoader.TryGetCachedFast(fullPath, 720, out BitmapImage? cached))
-        {
-            image.Source = cached;
-            layers.Background = TileLetterboxBrush;
-            placeholder.Visibility = Visibility.Collapsed;
-        }
-        else
+        else if (!hasCachedThumb)
         {
             _gridLazyLoader.Register(
-                button,
+                overlay,
                 image,
-                placeholder,
-                fullPath,
+                placeholder!,
+                fullPath!,
                 720,
                 ShowTileLoadError,
                 () => layers.Background = TileLetterboxBrush);
         }
 
-        return button;
+        return overlay;
     }
 
     private static async Task LoadHoverCoverAsync(
@@ -3368,6 +3822,10 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         bool next = !record.IsFavorite;
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            !next && string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal)
+                ? new HashSet<string>(StringComparer.Ordinal) { record.Id }
+                : null);
         _isBatchBusy = true;
         RefreshSelectionToolbar();
         try
@@ -3391,7 +3849,7 @@ public sealed class ScreenshotAlbumPage : Page
         finally
         {
             _isBatchBusy = false;
-            ReloadAfterGalleryAction();
+            ReloadAfterGalleryAction(scrollAnchor);
         }
     }
 
@@ -3420,6 +3878,8 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(StringComparer.Ordinal) { record.Id });
         _isBatchBusy = true;
         RefreshSelectionToolbar();
         try
@@ -3460,7 +3920,7 @@ public sealed class ScreenshotAlbumPage : Page
         finally
         {
             _isBatchBusy = false;
-            ReloadAfterGalleryAction();
+            ReloadAfterGalleryAction(scrollAnchor);
         }
     }
 
@@ -3601,6 +4061,8 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(StringComparer.Ordinal) { record.Id });
         _isBatchBusy = true;
         RefreshSelectionToolbar();
         try
@@ -3630,7 +4092,7 @@ public sealed class ScreenshotAlbumPage : Page
         finally
         {
             _isBatchBusy = false;
-            ReloadAfterGalleryAction();
+            ReloadAfterGalleryAction(scrollAnchor);
         }
     }
 
@@ -3671,6 +4133,8 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(StringComparer.Ordinal) { record.Id });
         bool deletePhysicalFile = deleteFileCheck.IsChecked == true;
         _isBatchBusy = true;
         RefreshSelectionToolbar();
@@ -3703,11 +4167,11 @@ public sealed class ScreenshotAlbumPage : Page
         finally
         {
             _isBatchBusy = false;
-            ReloadAfterGalleryAction();
+            ReloadAfterGalleryAction(scrollAnchor);
         }
     }
 
-    private void ReloadAfterGalleryAction()
+    private void ReloadAfterGalleryAction(GridScrollAnchor? scrollAnchor = null)
     {
         CancelRefresh();
         _refreshPending = false;
@@ -3715,7 +4179,7 @@ public sealed class ScreenshotAlbumPage : Page
         {
             double preservedOffset = _scrollViewer.VerticalOffset;
             ReloadData();
-            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset);
+            RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset, scrollAnchor: scrollAnchor);
         }
         else
         {
@@ -3831,16 +4295,17 @@ public sealed class ScreenshotAlbumPage : Page
 
     private async Task OpenLightboxAsync(IReadOnlyList<ScreenshotRecord> records, int index)
     {
-        if (_lightbox.IsOpen || records.Count == 0)
+        if (_lightbox?.IsOpen == true || records.Count == 0)
         {
             return;
         }
 
         SaveViewScrollOffset(_activeView, _scrollViewer.VerticalOffset);
+        _preLightboxAnchors = CaptureVisibleGridAnchors();
         HidePageStatus();
         _header.Visibility = Visibility.Collapsed;
         _scrollViewer.Visibility = Visibility.Collapsed;
-        await _lightbox.OpenAsync(records, index, _settings, _games);
+        await EnsureLightbox().OpenAsync(records, index, _settings, _games);
     }
 
     private void OpenGameDetail(Guid gameUuid)
@@ -4144,13 +4609,82 @@ public sealed class ScreenshotAlbumPage : Page
         _selectedRecordIds.RemoveWhere(id => !visibleIds.Contains(id));
     }
 
+    private static void EnsureTileSelectionVisuals(TileRef tile, GridTilePalette palette)
+    {
+        if (tile.SelectionRing is not null)
+        {
+            return;
+        }
+
+        var selectionRing = new Border
+        {
+            CornerRadius = new CornerRadius(AlbumTheme.CardCornerRadius),
+            BorderThickness = new Thickness(2),
+            BorderBrush = palette.AccentFill,
+            Background = null,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
+        var selectionCheck = new FontIcon
+        {
+            Glyph = "\uE73E",
+            FontSize = 12,
+            Foreground = palette.TextOnAccent,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var selectionIndicator = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(8, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = selectionCheck
+        };
+        tile.Overlay.Children.Add(selectionRing);
+        tile.Overlay.Children.Add(selectionIndicator);
+        tile.SelectionRing = selectionRing;
+        tile.Indicator = selectionIndicator;
+        tile.Check = selectionCheck;
+    }
+
     private void UpdateTileSelectionVisuals()
     {
+        if (!_multiSelectMode)
+        {
+            foreach (TileRef tile in _tileRefs)
+            {
+                if (tile.SelectionRing is not null)
+                {
+                    tile.SelectionRing.Visibility = Visibility.Collapsed;
+                }
+
+                if (tile.Indicator is not null)
+                {
+                    tile.Indicator.Visibility = Visibility.Collapsed;
+                }
+
+                if (tile.Check is not null)
+                {
+                    tile.Check.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            return;
+        }
+
+        GridTilePalette palette = CreateGridTilePalette();
         foreach (TileRef tile in _tileRefs)
         {
-            bool selected = _multiSelectMode && _selectedRecordIds.Contains(tile.RecordId);
-            tile.Indicator.Visibility = _multiSelectMode ? Visibility.Visible : Visibility.Collapsed;
-            ApplyTileSelectionVisual(tile.SelectionRing, tile.Indicator, tile.Check, selected);
+            EnsureTileSelectionVisuals(tile, palette);
+            bool selected = _selectedRecordIds.Contains(tile.RecordId);
+            tile.Indicator!.Visibility = Visibility.Visible;
+            ApplyTileSelectionVisual(tile.SelectionRing!, tile.Indicator!, tile.Check!, selected, palette);
         }
     }
 
@@ -4158,23 +4692,24 @@ public sealed class ScreenshotAlbumPage : Page
         Border selectionRing,
         Border indicator,
         FontIcon check,
-        bool selected)
+        bool selected,
+        GridTilePalette palette)
     {
         if (selected)
         {
-            selectionRing.BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill);
+            selectionRing.BorderBrush = palette.AccentFill;
             selectionRing.Visibility = Visibility.Visible;
-            indicator.Background = AlbumTheme.GetBrush(null, AlbumTheme.AccentFill);
+            indicator.Background = palette.AccentFill;
             indicator.BorderBrush = null;
             indicator.BorderThickness = new Thickness(0);
-            check.Foreground = AlbumTheme.GetBrush(null, AlbumTheme.TextOnAccent);
+            check.Foreground = palette.TextOnAccent;
             check.Visibility = Visibility.Visible;
             return;
         }
 
         selectionRing.Visibility = Visibility.Collapsed;
-        indicator.Background = new SolidColorBrush(Color.FromArgb(64, 0, 0, 0));
-        indicator.BorderBrush = AlbumTheme.GetBrush(null, AlbumTheme.ControlStrongStroke);
+        indicator.Background = SelectionUncheckedBrush;
+        indicator.BorderBrush = palette.ControlStrongStroke;
         indicator.BorderThickness = new Thickness(1);
         check.Visibility = Visibility.Collapsed;
     }
@@ -4286,7 +4821,7 @@ public sealed class ScreenshotAlbumPage : Page
         }
     }
 
-    private void ScheduleMissingFilesCheck()
+    private void ScheduleMissingFilesCheck(bool force = false)
     {
         CancelMissingFilesCheck();
         if (!_isPageLoaded || _disposed || _records.Count == 0)
@@ -4300,6 +4835,19 @@ public sealed class ScreenshotAlbumPage : Page
         {
             HideMissingFilesBanner();
             return;
+        }
+
+        if (!force &&
+            _lastMissingCheckIndexTicks == _cachedIndexWriteTicks &&
+            _lastMissingIdsSnapshot is not null &&
+            (DateTime.UtcNow.Ticks - _lastMissingCheckUtcTicks) < TimeSpan.FromSeconds(30).Ticks)
+        {
+            if (!_lastMissingArchiveRootMissing && _lastMissingIdsSnapshot.Count == 0)
+            {
+                _missingRecordIds.Clear();
+                HideMissingFilesBanner();
+                return;
+            }
         }
 
         var cts = new CancellationTokenSource();
@@ -4325,7 +4873,7 @@ public sealed class ScreenshotAlbumPage : Page
                     return (false, new List<string>());
                 }
 
-                return (true, Plugin.Store.FindMissingRecordIds(archiveRoot));
+                return (true, Plugin.Store.FindMissingRecordIds(archiveRoot, cts.Token));
             }, cts.Token);
         }
         catch (OperationCanceledException)
@@ -4341,6 +4889,11 @@ public sealed class ScreenshotAlbumPage : Page
         {
             return;
         }
+
+        _lastMissingCheckUtcTicks = DateTime.UtcNow.Ticks;
+        _lastMissingCheckIndexTicks = _cachedIndexWriteTicks;
+        _lastMissingArchiveRootMissing = !archiveRootExists;
+        _lastMissingIdsSnapshot = missingIds;
 
         if (!archiveRootExists)
         {
@@ -4776,9 +5329,36 @@ public sealed class ScreenshotAlbumPage : Page
         DateTimeOffset LatestCapturedAt,
         HostGameInfo? HostGame);
 
-    private sealed record TileRef(
+    private sealed record GridScrollAnchor(
         string RecordId,
-        Border SelectionRing,
-        Border Indicator,
-        FontIcon Check);
+        double ViewportY,
+        double FallbackOffset);
+
+    private sealed record GridTilePalette(
+        Brush Surface,
+        Brush Stroke,
+        Brush HoverStroke,
+        Brush Muted,
+        Brush AccentFill,
+        Brush TextOnAccent,
+        Brush ControlStrongStroke,
+        Brush HoverBackdrop,
+        Brush HoverBorder);
+
+    private sealed class TileRef
+    {
+        public TileRef(string recordId, FrameworkElement container, Grid overlay)
+        {
+            RecordId = recordId;
+            Container = container;
+            Overlay = overlay;
+        }
+
+        public string RecordId { get; }
+        public FrameworkElement Container { get; }
+        public Grid Overlay { get; }
+        public Border? SelectionRing { get; set; }
+        public Border? Indicator { get; set; }
+        public FontIcon? Check { get; set; }
+    }
 }

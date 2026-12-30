@@ -37,6 +37,8 @@ internal sealed class AlbumStore
     private readonly object _ioLock = new();
     private List<ScreenshotRecord>? _cache;
     private HashSet<string>? _shaCache;
+    private string? _lastBackedUpCorruptIndexKey;
+    private string? _lastBackedUpCorruptSettingsKey;
 
     public string DataDirectory { get; }
     public string SettingsFilePath { get; }
@@ -67,7 +69,7 @@ internal sealed class AlbumStore
             {
                 try
                 {
-                    string json = File.ReadAllText(SettingsFilePath, Utf8NoBom);
+                    string json = ReadAllTextWithRetry(SettingsFilePath);
                     settings = string.IsNullOrWhiteSpace(json)
                         ? new AlbumSettings()
                         : JsonSerializer.Deserialize<AlbumSettings>(json, ReadOptions) ?? new AlbumSettings();
@@ -95,11 +97,31 @@ internal sealed class AlbumStore
         }
     }
 
+    public AlbumSettings UpdateSettings(Action<AlbumSettings> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+
+        lock (_ioLock)
+        {
+            AlbumSettings settings = LoadSettingsStrictLocked();
+            Normalize(settings);
+            mutator(settings);
+            Normalize(settings);
+            string payload = JsonSerializer.Serialize(settings, WriteOptions);
+            WriteAtomicLocked(SettingsFilePath, payload);
+            return settings;
+        }
+    }
+
     public List<ScreenshotRecord> LoadIndex()
     {
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            if (!TryEnsureLoadedLocked())
+            {
+                return new List<ScreenshotRecord>();
+            }
+
             return _cache!.Select(static r => r.Clone()).ToList();
         }
     }
@@ -117,14 +139,22 @@ internal sealed class AlbumStore
         }
     }
 
-    public void AddOrUpdateRecord(ScreenshotRecord record)
+    public void AddOrUpdateRecord(ScreenshotRecord record, IReadOnlyCollection<string>? removeRecordIds = null)
     {
         ArgumentNullException.ThrowIfNull(record);
 
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            EnsureLoadedForWriteLocked();
             List<ScreenshotRecord> nextCache = _cache!.Select(static r => r.Clone()).ToList();
+            if (removeRecordIds is { Count: > 0 })
+            {
+                var removeSet = new HashSet<string>(removeRecordIds, StringComparer.Ordinal);
+                nextCache.RemoveAll(r =>
+                    removeSet.Contains(r.Id) &&
+                    !string.Equals(r.Id, record.Id, StringComparison.Ordinal));
+            }
+
             int index = nextCache.FindIndex(r => string.Equals(r.Id, record.Id, StringComparison.Ordinal));
             if (index >= 0)
             {
@@ -150,7 +180,7 @@ internal sealed class AlbumStore
 
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            EnsureLoadedForWriteLocked();
             List<ScreenshotRecord> nextCache = _cache!
                 .Where(r => !string.Equals(r.Id, recordId, StringComparison.Ordinal))
                 .ToList();
@@ -174,7 +204,7 @@ internal sealed class AlbumStore
 
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            EnsureLoadedForWriteLocked();
             int index = _cache!.FindIndex(r => string.Equals(r.Id, recordId, StringComparison.Ordinal));
             if (index < 0)
             {
@@ -198,8 +228,35 @@ internal sealed class AlbumStore
 
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            if (!TryEnsureLoadedLocked())
+            {
+                return false;
+            }
+
             return _shaCache!.Contains(sha256Prefix.ToLowerInvariant());
+        }
+    }
+
+    public List<ScreenshotRecord> FindRecordsBySha256Prefix(string sha256Prefix)
+    {
+        if (string.IsNullOrWhiteSpace(sha256Prefix))
+        {
+            return new List<ScreenshotRecord>();
+        }
+
+        string normalized = sha256Prefix.Trim().ToLowerInvariant();
+        lock (_ioLock)
+        {
+            if (!TryEnsureLoadedLocked() || !_shaCache!.Contains(normalized))
+            {
+                return new List<ScreenshotRecord>();
+            }
+
+            return _cache!
+                .Where(r => !string.IsNullOrWhiteSpace(r.Sha256Prefix) &&
+                            string.Equals(r.Sha256Prefix.Trim(), normalized, StringComparison.OrdinalIgnoreCase))
+                .Select(static r => r.Clone())
+                .ToList();
         }
     }
 
@@ -214,14 +271,36 @@ internal sealed class AlbumStore
             return 0;
         }
 
+        List<(string Id, string? RelativePath)> snapshot;
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
+            EnsureLoadedForWriteLocked();
+            snapshot = _cache!.Select(static r => (r.Id, (string?)r.RelativePath)).ToList();
+        }
+
+        var missingById = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach ((string id, string? relativePath) in snapshot)
+        {
+            if (IsRecordFileMissing(archiveRoot, relativePath))
+            {
+                missingById[id] = relativePath;
+            }
+        }
+
+        if (missingById.Count == 0)
+        {
+            return 0;
+        }
+
+        lock (_ioLock)
+        {
+            EnsureLoadedForWriteLocked();
             var nextCache = new List<ScreenshotRecord>(_cache!.Count);
             int removed = 0;
             foreach (ScreenshotRecord record in _cache!)
             {
-                if (IsRecordFileMissing(archiveRoot, record.RelativePath))
+                if (missingById.TryGetValue(record.Id, out string? checkedPath) &&
+                    string.Equals(checkedPath, record.RelativePath, StringComparison.OrdinalIgnoreCase))
                 {
                     removed++;
                 }
@@ -245,32 +324,41 @@ internal sealed class AlbumStore
     /// <summary>
     /// Counts index entries whose archive files no longer exist without modifying the index.
     /// </summary>
-    public int CountMissingFiles(string archiveRoot) => FindMissingRecordIds(archiveRoot).Count;
+    public int CountMissingFiles(string archiveRoot, CancellationToken ct = default) =>
+        FindMissingRecordIds(archiveRoot, ct).Count;
 
     /// <summary>
     /// Returns the record IDs whose archive files no longer exist without modifying the index.
     /// </summary>
-    public List<string> FindMissingRecordIds(string archiveRoot)
+    public List<string> FindMissingRecordIds(string archiveRoot, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(archiveRoot))
         {
             return new List<string>();
         }
 
+        List<(string Id, string? RelativePath)> snapshot;
         lock (_ioLock)
         {
-            EnsureLoadedLocked();
-            var missing = new List<string>();
-            foreach (ScreenshotRecord record in _cache!)
+            if (!TryEnsureLoadedLocked())
             {
-                if (IsRecordFileMissing(archiveRoot, record.RelativePath))
-                {
-                    missing.Add(record.Id);
-                }
+                return new List<string>();
             }
 
-            return missing;
+            snapshot = _cache!.Select(static r => (r.Id, (string?)r.RelativePath)).ToList();
         }
+
+        var missing = new List<string>();
+        foreach ((string id, string? relativePath) in snapshot)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsRecordFileMissing(archiveRoot, relativePath))
+            {
+                missing.Add(id);
+            }
+        }
+
+        return missing;
     }
 
     public string ResolveWatchDirectory(AlbumSettings settings)
@@ -377,7 +465,60 @@ internal sealed class AlbumStore
         }
     }
 
-    private void EnsureLoadedLocked()
+    private AlbumSettings LoadSettingsStrictLocked()
+    {
+        if (!File.Exists(SettingsFilePath))
+        {
+            return new AlbumSettings();
+        }
+
+        string json = ReadAllTextWithRetry(SettingsFilePath);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            var info = new FileInfo(SettingsFilePath);
+            if (info.Length == 0)
+            {
+                return new AlbumSettings();
+            }
+
+            TryBackupCorruptFileOnce(SettingsFilePath, ref _lastBackedUpCorruptSettingsKey);
+            throw new InvalidDataException("配置文件内容异常，已备份原文件并拒绝覆盖写入");
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<AlbumSettings>(json, ReadOptions) ?? new AlbumSettings();
+        }
+        catch (JsonException ex)
+        {
+            TryBackupCorruptFileOnce(SettingsFilePath, ref _lastBackedUpCorruptSettingsKey);
+            throw new InvalidDataException("配置文件格式损坏，已备份原文件并拒绝覆盖写入", ex);
+        }
+    }
+
+    private bool TryEnsureLoadedLocked()
+    {
+        if (_cache is not null && _shaCache is not null)
+        {
+            return true;
+        }
+
+        try
+        {
+            EnsureLoadedForWriteLocked();
+            return true;
+        }
+        catch
+        {
+            // Keep _cache null so transient read/lock errors will retry on the next access
+            // instead of poisoning memory with an empty index.
+            _cache = null;
+            _shaCache = null;
+            return false;
+        }
+    }
+
+    private void EnsureLoadedForWriteLocked()
     {
         if (_cache is not null && _shaCache is not null)
         {
@@ -387,26 +528,95 @@ internal sealed class AlbumStore
         var list = new List<ScreenshotRecord>();
         if (File.Exists(IndexFilePath))
         {
-            try
+            string json = ReadAllTextWithRetry(IndexFilePath);
+            if (!string.IsNullOrWhiteSpace(json))
             {
-                string json = File.ReadAllText(IndexFilePath, Utf8NoBom);
-                if (!string.IsNullOrWhiteSpace(json))
+                try
                 {
                     AlbumIndexDocument? doc = JsonSerializer.Deserialize<AlbumIndexDocument>(json, ReadOptions);
-                    if (doc?.Entries is { Count: > 0 })
+                    if (doc is null)
+                    {
+                        TryBackupCorruptFileOnce(IndexFilePath, ref _lastBackedUpCorruptIndexKey);
+                        throw new InvalidDataException("索引文件内容为空对象，已备份原文件并拒绝覆盖写入");
+                    }
+
+                    if (doc.Entries is { Count: > 0 })
                     {
                         list = doc.Entries.Where(static r => r is not null).ToList();
                     }
                 }
+                catch (JsonException ex)
+                {
+                    TryBackupCorruptFileOnce(IndexFilePath, ref _lastBackedUpCorruptIndexKey);
+                    throw new InvalidDataException("索引文件格式损坏，已备份原文件并拒绝覆盖写入", ex);
+                }
             }
-            catch
+            else
             {
-                list = new List<ScreenshotRecord>();
+                var info = new FileInfo(IndexFilePath);
+                if (info.Length > 0)
+                {
+                    TryBackupCorruptFileOnce(IndexFilePath, ref _lastBackedUpCorruptIndexKey);
+                    throw new InvalidDataException("索引文件内容异常，已备份原文件并拒绝覆盖写入");
+                }
             }
         }
 
         _cache = list;
         RebuildShaCacheLocked();
+    }
+
+    private static string ReadAllTextWithRetry(string path)
+    {
+        int[] delaysMs = { 25, 75 };
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
+                return reader.ReadToEnd();
+            }
+            catch (Exception ex) when (attempt < delaysMs.Length &&
+                                       (ex is IOException || ex is UnauthorizedAccessException))
+            {
+                Thread.Sleep(delaysMs[attempt]);
+            }
+        }
+    }
+
+    private static void TryBackupCorruptFileOnce(string path, ref string? lastBackedUpKey)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length <= 0)
+            {
+                return;
+            }
+
+            string key = $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+            if (string.Equals(lastBackedUpKey, key, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            string backupPath = $"{path}.corrupt.{DateTime.Now:yyyyMMdd_HHmmss}.bak";
+            if (!File.Exists(backupPath))
+            {
+                File.Copy(path, backupPath, overwrite: false);
+            }
+
+            lastBackedUpKey = key;
+        }
+        catch
+        {
+            // Best-effort backup only.
+        }
     }
 
     private void RebuildShaCacheLocked()
@@ -467,17 +677,41 @@ internal sealed class AlbumStore
     private void WriteAtomicLocked(string path, string payload)
     {
         Directory.CreateDirectory(DataDirectory);
-        string tempPath = path + ".tmp";
-
-        using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var writer = new StreamWriter(stream, Utf8NoBom))
+        string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        string? pendingTempPath = tempPath;
+        try
         {
-            writer.Write(payload);
-            writer.Flush();
-            stream.Flush(flushToDisk: true);
-        }
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, Utf8NoBom))
+            {
+                writer.Write(payload);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
 
-        File.Move(tempPath, path, overwrite: true);
+            int[] delaysMs = { 25, 75 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                    pendingTempPath = null;
+                    break;
+                }
+                catch (Exception ex) when (attempt < delaysMs.Length &&
+                                           (ex is IOException || ex is UnauthorizedAccessException))
+                {
+                    Thread.Sleep(delaysMs[attempt]);
+                }
+            }
+        }
+        finally
+        {
+            if (pendingTempPath is not null)
+            {
+                TryDeleteFile(pendingTempPath);
+            }
+        }
     }
 
     private static void Normalize(AlbumSettings settings)

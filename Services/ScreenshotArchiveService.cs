@@ -96,7 +96,7 @@ internal sealed class ScreenshotArchiveService
                     return null;
                 }
 
-                if (_store.HasSha256Prefix(sha256Prefix))
+                if (HasLiveArchivedSha256(sha256Prefix, settings.ArchiveRoot, out _))
                 {
                     _log(InfoBarSeverity.Informational, $"检测到重复截图，已跳过: {Path.GetFileName(sourcePath)}");
                     return null;
@@ -114,7 +114,7 @@ internal sealed class ScreenshotArchiveService
                 await _transferGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (_store.HasSha256Prefix(sha256Prefix))
+                    if (HasLiveArchivedSha256(sha256Prefix, settings.ArchiveRoot, out List<string> staleRecordIds))
                     {
                         _log(InfoBarSeverity.Informational, $"检测到重复截图，已跳过: {Path.GetFileName(sourcePath)}");
                         return null;
@@ -164,18 +164,6 @@ internal sealed class ScreenshotArchiveService
                         }
                     }
 
-                    if (settings.IsMoveMode)
-                    {
-                        try
-                        {
-                            File.Delete(sourcePath);
-                        }
-                        catch (Exception ex)
-                        {
-                            _log(InfoBarSeverity.Warning, $"删除源文件失败（归档已完成）: {Path.GetFileName(sourcePath)} - {ex.Message}");
-                        }
-                    }
-
                     var record = new ScreenshotRecord
                     {
                         Id = Guid.NewGuid().ToString("N"),
@@ -193,7 +181,28 @@ internal sealed class ScreenshotArchiveService
                         Note = null
                     };
 
-                    _store.AddOrUpdateRecord(record);
+                    try
+                    {
+                        _store.AddOrUpdateRecord(record, staleRecordIds.Count > 0 ? staleRecordIds : null);
+                    }
+                    catch
+                    {
+                        SafeDeleteFile(destFullPath);
+                        throw;
+                    }
+
+                    if (settings.IsMoveMode)
+                    {
+                        try
+                        {
+                            File.Delete(sourcePath);
+                        }
+                        catch (Exception ex)
+                        {
+                            _log(InfoBarSeverity.Warning, $"删除源文件失败（归档已完成）: {Path.GetFileName(sourcePath)} - {ex.Message}");
+                        }
+                    }
+
                     RaiseArchived(record);
                     RaiseIndexChanged();
                     _log(InfoBarSeverity.Success, $"已归档截图: {record.RelativePath}");
@@ -282,7 +291,9 @@ internal sealed class ScreenshotArchiveService
                     destinationDirectory,
                     expectedSize,
                     creationTimeUtc,
-                    lastWriteTimeUtc);
+                    lastWriteTimeUtc,
+                    () => Plugin.Watcher?.SuppressPathBriefly(destinationPath, TimeSpan.FromSeconds(10)));
+                Plugin.Watcher?.SuppressPathBriefly(destinationPath, TimeSpan.FromSeconds(10));
 
                 _store.RemoveRecord(record.Id);
 
@@ -290,16 +301,17 @@ internal sealed class ScreenshotArchiveService
                 {
                     try
                     {
-                        AlbumSettings latestSettings = _store.LoadSettings();
-                        latestSettings.IgnoredHistorySha256Prefixes ??= new List<string>();
                         string key = record.Sha256Prefix.Trim().ToLowerInvariant();
-                        bool exists = latestSettings.IgnoredHistorySha256Prefixes.Any(prefix =>
-                            string.Equals(prefix?.Trim(), key, StringComparison.OrdinalIgnoreCase));
-                        if (!exists)
+                        _store.UpdateSettings(latestSettings =>
                         {
-                            latestSettings.IgnoredHistorySha256Prefixes.Add(key);
-                            _store.SaveSettings(latestSettings);
-                        }
+                            latestSettings.IgnoredHistorySha256Prefixes ??= new List<string>();
+                            bool exists = latestSettings.IgnoredHistorySha256Prefixes.Any(prefix =>
+                                string.Equals(prefix?.Trim(), key, StringComparison.OrdinalIgnoreCase));
+                            if (!exists)
+                            {
+                                latestSettings.IgnoredHistorySha256Prefixes.Add(key);
+                            }
+                        });
                     }
                     catch (Exception ex)
                     {
@@ -368,6 +380,8 @@ internal sealed class ScreenshotArchiveService
 
                 string currentFolder = Path.GetDirectoryName(record.RelativePath) ?? string.Empty;
                 string currentFileName = Path.GetFileName(record.RelativePath);
+                string? movedFromPath = null;
+                string? movedToPath = null;
 
                 if (!string.Equals(currentFolder, newFolder, StringComparison.OrdinalIgnoreCase))
                 {
@@ -379,6 +393,8 @@ internal sealed class ScreenshotArchiveService
                         try
                         {
                             File.Move(oldFullPath, destFullPath);
+                            movedFromPath = oldFullPath;
+                            movedToPath = destFullPath;
                         }
                         catch (Exception ex)
                         {
@@ -402,6 +418,21 @@ internal sealed class ScreenshotArchiveService
                 }
                 catch (Exception ex)
                 {
+                    if (movedFromPath is not null && movedToPath is not null)
+                    {
+                        try
+                        {
+                            if (File.Exists(movedToPath) && !File.Exists(movedFromPath))
+                            {
+                                File.Move(movedToPath, movedFromPath);
+                            }
+                        }
+                        catch
+                        {
+                            // Best-effort rollback only.
+                        }
+                    }
+
                     _log(InfoBarSeverity.Warning, $"重新归类截图失败: {ex.Message}");
                     return (false, ex.Message);
                 }
@@ -793,11 +824,13 @@ internal sealed class ScreenshotArchiveService
             {
                 // Settled historical files can be accepted on the first exclusive probe. If the
                 // probe succeeds, no writer holds the file and a second size sample adds no value.
-                // Live captures keep the original two-sample path below.
+                // Historical PNGs that have been untouched for >= 30s and pass an exclusive open
+                // probe are accepted even if an external tool (e.g. emulator) omitted the IEND
+                // trailer, while live captures keep the strict two-sample + IEND path below.
                 if (attempt == 0 && isBatchHistorical &&
                     TryProbeExclusive(path, out long exclusiveSize) &&
                     exclusiveSize > 0 &&
-                    (!IsPngExtension(path) || IsPngComplete(path)))
+                    (!IsPngExtension(path) || IsPngComplete(path) || IsSettledHistoricalFile(path)))
                 {
                     return true;
                 }
@@ -851,6 +884,19 @@ internal sealed class ScreenshotArchiveService
             return false;
         }
         catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSettledHistoricalFile(string path)
+    {
+        try
+        {
+            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(path);
+            return (DateTime.UtcNow - lastWriteUtc) >= TimeSpan.FromSeconds(30);
+        }
+        catch
         {
             return false;
         }
@@ -1077,18 +1123,65 @@ internal sealed class ScreenshotArchiveService
         return builder.ToString().TrimEnd(' ', '.');
     }
 
+    internal bool HasLiveArchivedSha256(string sha256Prefix, string archiveRoot) =>
+        HasLiveArchivedSha256(sha256Prefix, archiveRoot, out _);
+
+    private bool HasLiveArchivedSha256(
+        string sha256Prefix,
+        string archiveRoot,
+        out List<string> staleRecordIds)
+    {
+        staleRecordIds = new List<string>();
+        if (string.IsNullOrWhiteSpace(sha256Prefix))
+        {
+            return false;
+        }
+
+        List<ScreenshotRecord> matches = _store.FindRecordsBySha256Prefix(sha256Prefix);
+        if (matches.Count == 0)
+        {
+            return false;
+        }
+
+        // If the archive root directory itself is unavailable (e.g. unplugged drive),
+        // treat indexed entries as live so we never treat them as deleted.
+        if (string.IsNullOrWhiteSpace(archiveRoot) || !Directory.Exists(archiveRoot))
+        {
+            return true;
+        }
+
+        foreach (ScreenshotRecord match in matches)
+        {
+            string? resolved = ResolveArchiveFilePath(archiveRoot, match.RelativePath);
+            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+            {
+                staleRecordIds.Clear();
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(match.Id))
+            {
+                staleRecordIds.Add(match.Id);
+            }
+        }
+
+        return false;
+    }
+
     private static void MoveRestoredFile(
         string sourcePath,
         string destinationPath,
         string destinationDirectory,
         long expectedSize,
         DateTime creationTimeUtc,
-        DateTime lastWriteTimeUtc)
+        DateTime lastWriteTimeUtc,
+        Action? beforeFinalMove = null)
     {
         string? sourceRoot = Path.GetPathRoot(sourcePath);
         string? destinationRoot = Path.GetPathRoot(destinationPath);
         if (string.Equals(sourceRoot, destinationRoot, StringComparison.OrdinalIgnoreCase))
         {
+            beforeFinalMove?.Invoke();
             File.Move(sourcePath, destinationPath, overwrite: false);
             ApplyTimestampsBestEffort(destinationPath, creationTimeUtc, lastWriteTimeUtc);
             return;
@@ -1108,6 +1201,7 @@ internal sealed class ScreenshotArchiveService
             }
 
             ApplyTimestampsBestEffort(tempPath, creationTimeUtc, lastWriteTimeUtc);
+            beforeFinalMove?.Invoke();
             File.Move(tempPath, destinationPath, overwrite: false);
             pendingTempPath = null;
             ApplyTimestampsBestEffort(destinationPath, creationTimeUtc, lastWriteTimeUtc);

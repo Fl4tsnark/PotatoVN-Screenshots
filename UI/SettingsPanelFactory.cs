@@ -78,19 +78,19 @@ internal static class SettingsPanelFactory
 
         var capturePresetCombo = new ComboBox
         {
-            Width = 280,
+            Width = 220,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalContentAlignment = HorizontalAlignment.Stretch
         };
         var magpieOnlyItem = new ComboBoxItem
         {
-            Content = "仅 Magpie 截图（默认）",
+            Content = "仅 Magpie（默认）",
             Tag = CapturePresets.MagpieOnly
         };
         var combinedPresetItem = new ComboBoxItem
         {
-            Content = "Magpie + 其他截图工具（仅游戏运行时）",
+            Content = "Magpie + 其他截图",
             Tag = CapturePresets.MagpieAndWindowsInGame
         };
         capturePresetCombo.Items.Add(magpieOnlyItem);
@@ -250,15 +250,18 @@ internal static class SettingsPanelFactory
 
             archiveRootDescription.Text = settings.ArchiveRoot;
 
-            capturePresetDescription.Text = settings.CapturePreset switch
-            {
-                CapturePresets.MagpieAndWindowsInGame =>
-                    "游戏运行时自动归档 Magpie 及 Windows 原生 / PixPin / Snipaste 等截图。",
-                CapturePresets.Custom =>
-                    $"自定义规则：{settings.FileNamePatterns}",
-                _ =>
-                    "仅归档 Magpie 截图，不误伤平时截屏。"
-            };
+            capturePresetCombo.IsEnabled = settings.AutoArchiveEnabled;
+            capturePresetDescription.Text = !settings.AutoArchiveEnabled
+                ? "自动归档已关闭，开启后生效。"
+                : settings.CapturePreset switch
+                {
+                    CapturePresets.MagpieAndWindowsInGame =>
+                        "游戏运行时自动归档 Magpie 及 Windows 原生 / PixPin / Snipaste 等截图。",
+                    CapturePresets.Custom =>
+                        $"自定义规则：{settings.FileNamePatterns}",
+                    _ =>
+                        "仅归档 Magpie 截图，不误伤平时截屏。"
+                };
 
             bool isAutoWatch = string.IsNullOrWhiteSpace(settings.WatchDirectory);
             resetWatchButton.IsEnabled = !isAutoWatch;
@@ -267,11 +270,11 @@ internal static class SettingsPanelFactory
                 : $"自定义：{ResolveWatchPath()}";
         }
 
-        void SaveAndApply()
+        void UpdateAndApply(Action<AlbumSettings> mutator)
         {
             try
             {
-                Plugin.ApplyUpdatedSettings(settings);
+                settings = Plugin.UpdateSettings(mutator);
             }
             catch (Exception ex)
             {
@@ -288,8 +291,8 @@ internal static class SettingsPanelFactory
                 return;
             }
 
-            settings.AutoArchiveEnabled = autoArchiveToggle.IsOn;
-            SaveAndApply();
+            bool nextValue = autoArchiveToggle.IsOn;
+            UpdateAndApply(s => s.AutoArchiveEnabled = nextValue);
         };
 
         browseArchiveRootButton.Click += async (_, _) =>
@@ -304,8 +307,7 @@ internal static class SettingsPanelFactory
             {
                 string fullPath = Path.GetFullPath(picked);
                 Directory.CreateDirectory(fullPath);
-                settings.ArchiveRoot = fullPath;
-                SaveAndApply();
+                UpdateAndApply(s => s.ArchiveRoot = fullPath);
             }
             catch (Exception ex)
             {
@@ -332,8 +334,7 @@ internal static class SettingsPanelFactory
                 return;
             }
 
-            settings.CapturePreset = normalized;
-            SaveAndApply();
+            UpdateAndApply(s => s.CapturePreset = normalized);
         };
 
         modeCombo.SelectionChanged += (_, _) =>
@@ -351,8 +352,7 @@ internal static class SettingsPanelFactory
                 return;
             }
 
-            settings.ArchiveMode = normalized;
-            SaveAndApply();
+            UpdateAndApply(s => s.ArchiveMode = normalized);
         };
 
         browseWatchButton.Click += async (_, _) =>
@@ -365,8 +365,8 @@ internal static class SettingsPanelFactory
 
             try
             {
-                settings.WatchDirectory = Path.GetFullPath(picked);
-                SaveAndApply();
+                string fullPath = Path.GetFullPath(picked);
+                UpdateAndApply(s => s.WatchDirectory = fullPath);
             }
             catch (Exception ex)
             {
@@ -375,8 +375,7 @@ internal static class SettingsPanelFactory
         };
         resetWatchButton.Click += (_, _) =>
         {
-            settings.WatchDirectory = null;
-            SaveAndApply();
+            UpdateAndApply(s => s.WatchDirectory = null);
         };
         openWatchButton.Click += (_, _) =>
         {
