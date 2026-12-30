@@ -59,6 +59,7 @@ public sealed class ScreenshotAlbumPage : Page
     private readonly Button _gridViewButton;
     private readonly Button _gamesViewButton;
     private readonly Button _gameFilterButton;
+    private readonly Flyout _gameFilterFlyout;
     private readonly TextBlock _gameFilterText;
     private readonly FontIcon _gameFilterChevron;
     private readonly StackPanel _gameActionsPanel;
@@ -146,6 +147,7 @@ public sealed class ScreenshotAlbumPage : Page
     private bool _hasLoadedOnce;
     private bool _disposed;
     private bool _dialogOpen;
+    private bool _isGameFilterFlyoutOpen;
     private bool _refreshPending;
     private bool _updatingToolbar;
     private bool _suppressSearchChange;
@@ -208,26 +210,31 @@ public sealed class ScreenshotAlbumPage : Page
             FontSize = 10,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var gameFilterContent = new Grid { ColumnSpacing = 8 };
+        var gameFilterContent = new Grid { ColumnSpacing = 6 };
         gameFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         gameFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(_gameFilterText, 0);
         Grid.SetColumn(_gameFilterChevron, 1);
         gameFilterContent.Children.Add(_gameFilterText);
         gameFilterContent.Children.Add(_gameFilterChevron);
+        _gameFilterFlyout = GamePickerDialog.CreateFilterFlyout(
+            () => BuildFilterPickerGames(BuildGameFilterOptions()),
+            () => TryGetSelectedGameUuid(out Guid currentUuid) ? currentUuid : null,
+            ResolveCurrentTheme,
+            OnGameFilterPicked,
+            open => _isGameFilterFlyoutOpen = open);
         _gameFilterButton = new Button
         {
             Content = gameFilterContent,
             Height = 32,
-            MinWidth = 148,
-            MaxWidth = 260,
-            Padding = new Thickness(12, 0, 10, 1),
+            MaxWidth = 220,
+            Padding = new Thickness(10, 0, 9, 1),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius)
+            CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
+            Flyout = _gameFilterFlyout
         };
-        _gameFilterButton.Click += async (_, _) => await OpenGameFilterSearchPickerAsync(BuildGameFilterOptions());
         ToolTipService.SetToolTip(_gameFilterButton, "筛选游戏（按最后运行时间排序）");
 
         _openGameFolderButton = AlbumTheme.IconButton("\uE838", "打开所在文件夹");
@@ -286,7 +293,7 @@ public sealed class ScreenshotAlbumPage : Page
             FontSize = 10,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var mediaFilterContent = new Grid { ColumnSpacing = 8 };
+        var mediaFilterContent = new Grid { ColumnSpacing = 6 };
         mediaFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         mediaFilterContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(_mediaFilterText, 0);
@@ -296,9 +303,9 @@ public sealed class ScreenshotAlbumPage : Page
         _mediaFilterButton = new Button
         {
             Content = mediaFilterContent,
-            Width = 128,
+            MaxWidth = 152,
             Height = 32,
-            Padding = new Thickness(12, 0, 10, 1),
+            Padding = new Thickness(10, 0, 9, 1),
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -802,6 +809,7 @@ public sealed class ScreenshotAlbumPage : Page
         if (e.Key == VirtualKey.F &&
             (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down &&
             !_multiSelectMode &&
+            !_isGameFilterFlyoutOpen &&
             _lightbox?.IsOpen != true &&
             _historyOverlay?.IsOpen != true)
         {
@@ -810,7 +818,10 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
-        if (e.Key == VirtualKey.F5 && _lightbox?.IsOpen != true && _historyOverlay?.IsOpen != true)
+        if (e.Key == VirtualKey.F5 &&
+            !_isGameFilterFlyoutOpen &&
+            _lightbox?.IsOpen != true &&
+            _historyOverlay?.IsOpen != true)
         {
             RefreshAlbum();
             e.Handled = true;
@@ -819,7 +830,12 @@ public sealed class ScreenshotAlbumPage : Page
 
         if (e.Key == VirtualKey.Escape)
         {
-            if (_lightbox?.IsOpen == true)
+            if (_isGameFilterFlyoutOpen)
+            {
+                _gameFilterFlyout.Hide();
+                e.Handled = true;
+            }
+            else if (_lightbox?.IsOpen == true)
             {
                 _lightbox.Close();
                 e.Handled = true;
@@ -989,7 +1005,14 @@ public sealed class ScreenshotAlbumPage : Page
         _activeView = string.Equals(_persistedActiveView, "games", StringComparison.Ordinal) ? "games" : "grid";
         ApplyActiveViewHostVisibility();
         SetSelectedGameKey(_persistedSelectedGameKey);
-        SetMediaFilterSilently(NormalizeMediaFilter(_persistedMediaFilter));
+        string restoredMediaFilter = NormalizeMediaFilter(_persistedMediaFilter);
+        if (string.Equals(restoredMediaFilter, "unclassified", StringComparison.Ordinal) &&
+            (string.Equals(_activeView, "games", StringComparison.Ordinal) || HasSpecificGameFilter()))
+        {
+            restoredMediaFilter = "all";
+        }
+
+        SetMediaFilterSilently(restoredMediaFilter);
         string nextSearchText = _persistedSearchText ?? string.Empty;
         if (!string.Equals(_searchText, nextSearchText, StringComparison.Ordinal))
         {
@@ -1079,6 +1102,7 @@ public sealed class ScreenshotAlbumPage : Page
         CancelSearch();
         CancelMissingFilesCheck();
         HidePageStatus();
+        _gameFilterFlyout.Hide();
         _lightbox?.Close(notifyClosed: false);
         _historyOverlay?.CloseForUninstall(permanently);
         _header.Visibility = Visibility.Visible;
@@ -1569,9 +1593,14 @@ public sealed class ScreenshotAlbumPage : Page
             : "待归类";
         UpdateMediaFilterVisuals();
 
-        _gameFilterText.Text = ResolveSelectedGameDisplayName();
-        bool showGameActions = _selectedGameKey is not null &&
-                               !string.Equals(_selectedGameKey, "unclassified", StringComparison.OrdinalIgnoreCase);
+        string gameDisplayName = ResolveSelectedGameDisplayName();
+        _gameFilterText.Text = gameDisplayName;
+        bool showGameActions = HasSpecificGameFilter();
+        ToolTipService.SetToolTip(
+            _gameFilterButton,
+            showGameActions
+                ? $"{gameDisplayName}（点击切换筛选游戏）"
+                : "筛选游戏（按最后运行时间排序）");
         _gameActionsPanel.Visibility = showGameActions ? Visibility.Visible : Visibility.Collapsed;
         _openGameFolderButton.IsEnabled = showGameActions && FindSelectedGameRecord() is not null;
         _openGameDetailButton.IsEnabled = showGameActions && ResolveSelectedHostGame() is not null;
@@ -1770,6 +1799,12 @@ public sealed class ScreenshotAlbumPage : Page
         }
 
         string filter = NormalizeMediaFilter(rawFilter);
+        if (string.Equals(filter, "unclassified", StringComparison.Ordinal) && HasSpecificGameFilter())
+        {
+            UpdateMediaFilterVisuals();
+            return;
+        }
+
         bool exitedMissing = ExitMissingFilter(rerender: false);
         if (!exitedMissing && string.Equals(_mediaFilter, filter, StringComparison.Ordinal))
         {
@@ -1787,6 +1822,14 @@ public sealed class ScreenshotAlbumPage : Page
         _selectedRecordIds.Clear();
         UpdateTileSelectionVisuals();
         RefreshFilterLabels();
+        if (string.Equals(filter, "unclassified", StringComparison.Ordinal) &&
+            !string.Equals(_activeView, "grid", StringComparison.Ordinal))
+        {
+            SwitchToView("grid");
+            return;
+        }
+
+        SavePersistedUiState();
         RenderActiveView(resetScroll: true);
     }
 
@@ -1879,10 +1922,19 @@ public sealed class ScreenshotAlbumPage : Page
             return;
         }
 
-        ExitMissingFilter(rerender: false);
+        bool exitedMissing = ExitMissingFilter(rerender: false);
         bool specificGame = !string.IsNullOrWhiteSpace(gameKey) &&
                             !string.Equals(gameKey, "unclassified", StringComparison.OrdinalIgnoreCase);
-        SetSelectedGameKey(specificGame ? gameKey : null);
+        string? nextGameKey = specificGame ? gameKey : null;
+        bool alreadyMatches = !exitedMissing &&
+                              string.Equals(_selectedGameKey, nextGameKey, StringComparison.Ordinal) &&
+                              (!specificGame || string.Equals(_activeView, "grid", StringComparison.Ordinal));
+        if (alreadyMatches)
+        {
+            return;
+        }
+
+        SetSelectedGameKey(nextGameKey);
         SavePersistedUiState();
         if (specificGame && string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
         {
@@ -1912,28 +1964,9 @@ public sealed class ScreenshotAlbumPage : Page
         }
     }
 
-    private async Task OpenGameFilterSearchPickerAsync(IReadOnlyList<GameFilterOption> gameOptions)
+    private void OnGameFilterPicked(GamePickResult picked)
     {
-        if (_isBatchBusy)
-        {
-            return;
-        }
-
-        List<HostGameInfo> games = BuildFilterPickerGames(gameOptions);
-        if (games.Count == 0)
-        {
-            return;
-        }
-
-        Guid? selectedUuid = TryGetSelectedGameUuid(out Guid currentUuid) ? currentUuid : null;
-        GamePickResult? picked = await GamePickerDialog.ShowAsync(
-            "筛选游戏",
-            games,
-            selectedUuid,
-            allowUnclassified: false,
-            ShowDialogGuardedAsync,
-            allowAllGames: true);
-        if (picked is null || !_isPageLoaded || _disposed)
+        if (_isBatchBusy || !_isPageLoaded || _disposed)
         {
             return;
         }
@@ -2007,6 +2040,11 @@ public sealed class ScreenshotAlbumPage : Page
             if (_selectedGameKey is not null)
             {
                 SetSelectedGameKey(null);
+            }
+
+            if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
+            {
+                SetMediaFilterSilently("all");
             }
 
             RefreshFilterLabels();
@@ -3153,14 +3191,6 @@ public sealed class ScreenshotAlbumPage : Page
                     "还没有收藏的截图",
                     "在灯箱中点击“收藏”，值得回味的画面就会出现在这里。",
                     new EmptyAction("查看全部截图", null, true, ResetFiltersAndShowAll)));
-            }
-            else if (string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal))
-            {
-                _gamesViewHost.Children.Add(BuildEmptyState(
-                    "\uE7FC",
-                    "待归类截图不属于游戏分组",
-                    "切换到截图网格可按时间查看并批量整理待归类截图。",
-                    new EmptyAction("查看待归类截图", null, true, ShowUnclassifiedGrid)));
             }
             else
             {
@@ -4579,6 +4609,7 @@ public sealed class ScreenshotAlbumPage : Page
         _mediaAllItem.IsChecked = string.Equals(_mediaFilter, "all", StringComparison.Ordinal);
         _mediaFavoritesItem.IsChecked = string.Equals(_mediaFilter, "favorites", StringComparison.Ordinal);
         _mediaUnclassifiedItem.IsChecked = string.Equals(_mediaFilter, "unclassified", StringComparison.Ordinal);
+        _mediaUnclassifiedItem.IsEnabled = !HasSpecificGameFilter();
         _mediaFilterText.Text = _mediaFilter switch
         {
             "favorites" => _mediaFavoritesItem.Text,
@@ -4586,6 +4617,10 @@ public sealed class ScreenshotAlbumPage : Page
             _ => _mediaAllItem.Text
         };
     }
+
+    private bool HasSpecificGameFilter() =>
+        _selectedGameKey is not null &&
+        !string.Equals(_selectedGameKey, "unclassified", StringComparison.OrdinalIgnoreCase);
 
     private static string NormalizeMediaFilter(string? rawFilter) => rawFilter switch
     {

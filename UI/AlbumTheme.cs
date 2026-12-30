@@ -529,6 +529,9 @@ internal static class AlbumTheme
     public static Style? ResolveContentDialogStyle() =>
         TryGetStyle("DefaultContentDialogStyle", out Style? style) ? style : null;
 
+    public static Style? ResolveFlyoutPresenterStyle() =>
+        TryGetStyle("DefaultFlyoutPresenterStyle", out Style? style) ? style : null;
+
     public static string FormatFileSize(long bytes)
     {
         if (bytes < 0)
@@ -589,9 +592,17 @@ internal static class AlbumTheme
         DateTimeOffset localNow = DateTimeOffset.Now.ToLocalTime();
         DateTimeOffset localCaptured = capturedAt.ToLocalTime();
         TimeSpan elapsed = localNow - localCaptured;
+
         if (elapsed < TimeSpan.Zero)
         {
-            elapsed = TimeSpan.Zero;
+            if (elapsed > TimeSpan.FromMinutes(-5))
+            {
+                return "刚刚";
+            }
+
+            return localCaptured.Year == localNow.Year
+                ? localCaptured.ToString("MM-dd", CultureInfo.InvariantCulture)
+                : localCaptured.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         if (elapsed.TotalMinutes < 1)
@@ -614,17 +625,18 @@ internal static class AlbumTheme
             return $"昨天 {localCaptured:HH:mm}";
         }
 
-        if (elapsed.TotalDays < 30)
+        int calendarDays = (localNow.Date - localCaptured.Date).Days;
+        if (calendarDays >= 2 && calendarDays < 7)
         {
-            return $"{Math.Max(1, (int)Math.Floor(elapsed.TotalDays))} 天前";
+            return $"{calendarDays} 天前";
         }
 
-        if (elapsed.TotalDays < 365)
+        if (localCaptured.Year == localNow.Year)
         {
-            return $"{Math.Max(1, (int)Math.Floor(elapsed.TotalDays / 30d))} 个月前";
+            return localCaptured.ToString("MM-dd", CultureInfo.InvariantCulture);
         }
 
-        return $"{Math.Max(1, (int)Math.Floor(elapsed.TotalDays / 365d))} 年前";
+        return localCaptured.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     }
 
     private static bool TryGetStyle(string key, out Style? style)
