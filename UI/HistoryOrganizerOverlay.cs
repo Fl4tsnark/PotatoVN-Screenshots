@@ -355,7 +355,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
         _footerPanel.Visibility = Visibility.Collapsed;
         _footerPanel.Child = null;
-        _scrollViewer.IsEnabled = true;
+        SetContentInteractionLocked(false);
         _rescanButton.IsEnabled = true;
         _closeButton.IsEnabled = true;
 
@@ -581,13 +581,20 @@ internal sealed class HistoryOrganizerOverlay : Grid
         }
 
         UpdateOrganizerViewState();
-        _scrollViewer.IsEnabled = !_isExecuting;
+        SetContentInteractionLocked(_isExecuting || _hasCompleted);
         _rescanButton.IsEnabled = !_isExecuting;
         _closeButton.IsEnabled = !_isExecuting;
         UpdateSelectionToolbar();
         if (resetScroll)
         {
             _scrollViewer.ChangeView(null, 0, null, true);
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (_isOpen)
+                {
+                    _scrollViewer.ChangeView(null, 0, null, true);
+                }
+            });
         }
         else
         {
@@ -761,14 +768,14 @@ internal sealed class HistoryOrganizerOverlay : Grid
         left.Children.Add(_restoreIgnoredButton);
         left.Children.Add(_returnToPendingButton);
 
-        _startButton = AlbumTheme.ActionButton("归档已选 (0) 张", accent: false, subtle: false);
+        _startButton = AlbumTheme.ActionButton("归档已选 0 张", accent: false, subtle: false);
         _startButton.Height = 32;
-        _startButton.Padding = new Thickness(14, 0, 14, 1);
+        _startButton.Padding = new Thickness(14, 0, 14, 0);
         _startButton.VerticalContentAlignment = VerticalAlignment.Center;
         _startButton.Click += OnStartArchiveClick;
         _restoreAllIgnoredButton = AlbumTheme.ActionButton("全部恢复", accent: false, subtle: false);
         _restoreAllIgnoredButton.Height = 32;
-        _restoreAllIgnoredButton.Padding = new Thickness(14, 0, 14, 1);
+        _restoreAllIgnoredButton.Padding = new Thickness(14, 0, 14, 0);
         _restoreAllIgnoredButton.VerticalContentAlignment = VerticalAlignment.Center;
         _restoreAllIgnoredButton.IsEnabled = totalIgnored > 0;
         ToolTipService.SetToolTip(_restoreAllIgnoredButton, "清空全部忽略记录并重新扫描");
@@ -1350,7 +1357,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _forceRefreshOnClose = true;
         _lastProgress = null;
 
-        _scrollViewer.IsEnabled = false;
+        SetContentInteractionLocked(true);
         _rescanButton.IsEnabled = false;
         _closeButton.IsEnabled = false;
         UpdateSelectionToolbar();
@@ -1736,6 +1743,11 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
         void ApplyClusterSelection(Guid? uuid, bool updatePicker)
         {
+            if (_isExecuting || _hasCompleted || !_isOpen)
+            {
+                return;
+            }
+
             selectedUuid = uuid;
             foreach (HistoryScreenshotItem item in cluster.Items)
             {
@@ -2268,7 +2280,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
     private void IgnoreItems(IEnumerable<HistoryScreenshotItem> items)
     {
-        if (_isScanning || _isExecuting || _plan is null)
+        if (_isScanning || _isExecuting || _hasCompleted || _plan is null)
         {
             return;
         }
@@ -3008,6 +3020,11 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
     private void SetClusterArchiveSelection(HistoryCluster cluster, bool selected)
     {
+        if (_isExecuting || _hasCompleted)
+        {
+            return;
+        }
+
         foreach (HistoryScreenshotItem item in cluster.Items)
         {
             item.SelectedForArchive = selected;
@@ -3143,19 +3160,19 @@ internal sealed class HistoryOrganizerOverlay : Grid
         int count = selectedItems.Count;
         if (count == 0)
         {
-            return "归档已选 (0) 张";
+            return "归档已选 0 张";
         }
 
         bool hasArchived = selectedItems.Any(static item => item.IsArchivedUnclassified);
         bool hasSource = selectedItems.Any(static item => !item.IsArchivedUnclassified);
         if (hasArchived && hasSource)
         {
-            return $"处理已选 ({count}) 张";
+            return $"处理已选 {count} 张";
         }
 
         return hasArchived
-            ? $"归类已选 ({count}) 张"
-            : $"归档已选 ({count}) 张";
+            ? $"归类已选 {count} 张"
+            : $"归档已选 {count} 张";
     }
 
     private void OnRescanClick(object sender, RoutedEventArgs e)
@@ -3269,7 +3286,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _forceRefreshOnClose = true;
         _lastProgress = null;
 
-        _scrollViewer.IsEnabled = false;
+        SetContentInteractionLocked(true);
         _rescanButton.IsEnabled = false;
         _closeButton.IsEnabled = false;
         UpdateSelectionToolbar();
@@ -3325,7 +3342,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _isExecuting = false;
         _hasCompleted = true;
         UpdateSelectionToolbar();
-        _scrollViewer.IsEnabled = false;
+        SetContentInteractionLocked(true);
         _rescanButton.IsEnabled = true;
         _closeButton.IsEnabled = true;
 
@@ -3399,21 +3416,39 @@ internal sealed class HistoryOrganizerOverlay : Grid
             left.Children.Add(errorLine);
         }
 
+        Button continueButton = AlbumTheme.ActionButton("继续整理", "\uE72C");
+        continueButton.Click += (_, _) => _ = ScanAsync(refreshGames: false);
+
         Button returnButton = AlbumTheme.ActionButton("完成并返回相册", accent: false, subtle: false);
         returnButton.Click += (_, _) => CloseAndNotify(true);
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        actions.Children.Add(continueButton);
+        actions.Children.Add(returnButton);
 
         var grid = new Grid { ColumnSpacing = 14 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(left, 0);
-        Grid.SetColumn(returnButton, 1);
+        Grid.SetColumn(actions, 1);
         grid.Children.Add(left);
-        grid.Children.Add(returnButton);
+        grid.Children.Add(actions);
         _footerPanel.Child = AlbumTheme.Card(grid, inner: true, radius: AlbumTheme.CardCornerRadius, padding: new Thickness(12, 10, 12, 10));
         _footerPanel.Visibility = Visibility.Visible;
         _executionStatusText = null;
         _executionProgressBar = null;
         _cancelButton = null;
+    }
+
+    private void SetContentInteractionLocked(bool locked)
+    {
+        _contentPanel.IsHitTestVisible = !locked;
+        _contentPanel.Opacity = locked ? 0.65 : 1.0;
     }
 
     private void RequestExecutionCancel(string statusText)
@@ -3468,6 +3503,7 @@ internal sealed class HistoryOrganizerOverlay : Grid
         _completionSummary = null;
         _completionErrors = null;
         Visibility = Visibility.Collapsed;
+        SetContentInteractionLocked(false);
         _contentPanel.Children.Clear();
         _footerPanel.Child = null;
         _footerPanel.Visibility = Visibility.Collapsed;

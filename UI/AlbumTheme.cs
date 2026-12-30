@@ -243,6 +243,8 @@ internal static class AlbumTheme
         };
     }
 
+    private static readonly FontFamily UiMixedFontFamily = new("Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI");
+
     public static StackPanel ButtonContent(string label, string? glyph = null)
     {
         var content = new StackPanel
@@ -262,7 +264,13 @@ internal static class AlbumTheme
             });
         }
 
-        content.Children.Add(new TextBlock { Text = label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        content.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 13,
+            FontFamily = UiMixedFontFamily,
+            VerticalAlignment = VerticalAlignment.Center
+        });
         return content;
     }
 
@@ -400,6 +408,7 @@ internal static class AlbumTheme
             Text = label,
             FontSize = 12,
             FontWeight = FontWeights.Normal,
+            FontFamily = UiMixedFontFamily,
             TextWrapping = TextWrapping.NoWrap,
             VerticalAlignment = VerticalAlignment.Center
         };
