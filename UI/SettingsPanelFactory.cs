@@ -78,19 +78,17 @@ internal static class SettingsPanelFactory
 
         var capturePresetCombo = new ComboBox
         {
-            Width = 220,
             HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
+            VerticalAlignment = VerticalAlignment.Center
         };
         var magpieOnlyItem = new ComboBoxItem
         {
-            Content = "仅 Magpie（默认）",
+            Content = "Magpie",
             Tag = CapturePresets.MagpieOnly
         };
         var combinedPresetItem = new ComboBoxItem
         {
-            Content = "Magpie + 其他截图",
+            Content = "全部截图",
             Tag = CapturePresets.MagpieAndWindowsInGame
         };
         capturePresetCombo.Items.Add(magpieOnlyItem);
@@ -121,18 +119,17 @@ internal static class SettingsPanelFactory
 
         var modeCombo = new ComboBox
         {
-            Width = 220,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center
         };
         var moveModeItem = new ComboBoxItem
         {
-            Content = "移动文件（推荐）",
+            Content = "移动文件",
             Tag = AlbumSettings.ArchiveModeMove
         };
         var copyModeItem = new ComboBoxItem
         {
-            Content = "复制文件（保留原图）",
+            Content = "复制文件",
             Tag = AlbumSettings.ArchiveModeCopy
         };
         modeCombo.Items.Add(moveModeItem);
@@ -140,10 +137,22 @@ internal static class SettingsPanelFactory
         modeCombo.SelectedItem = settings.IsMoveMode ? moveModeItem : copyModeItem;
         (Border archiveModeCard, _) = CreateSettingCard(
             "归档方式",
-            "移动可保持原截图目录整洁；复制会保留原图。",
+            "移动不保留原图，复制保留原图",
             modeCombo);
         cards.Add(archiveModeCard);
         root.Children.Add(archiveModeCard);
+
+        void SyncPresetComboWidth()
+        {
+            double width = modeCombo.ActualWidth;
+            if (width > 0 && Math.Abs(capturePresetCombo.MinWidth - width) > 0.5)
+            {
+                capturePresetCombo.MinWidth = width;
+            }
+        }
+
+        modeCombo.SizeChanged += (_, _) => SyncPresetComboWidth();
+        modeCombo.Loaded += (_, _) => SyncPresetComboWidth();
 
         // Collapsed advanced section: keeps common settings uncluttered while preserving power controls.
         Button browseWatchButton = CreateInlineButton("更改…");
@@ -166,7 +175,7 @@ internal static class SettingsPanelFactory
             selectableDescription: true);
 
         Button pruneButton = CreateInlineButton("清理失联索引");
-        Button openDataButton = CreateInlineButton("数据目录");
+        Button openDataButton = CreateInlineButton("打开");
         var maintenanceButtons = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -175,9 +184,10 @@ internal static class SettingsPanelFactory
         };
         maintenanceButtons.Children.Add(pruneButton);
         maintenanceButtons.Children.Add(openDataButton);
+        string defaultMaintenanceText = $"数据目录：{store.DataDirectory}";
         (Grid maintenanceRow, TextBlock maintenanceDescription) = CreateAdvancedRow(
             "索引与数据",
-            $"索引位置：{store.DataDirectory}",
+            defaultMaintenanceText,
             maintenanceButtons,
             selectableDescription: true);
 
@@ -187,6 +197,8 @@ internal static class SettingsPanelFactory
             Margin = new Thickness(0, 8, 0, 8)
         };
         var advancedContent = new StackPanel { Spacing = 0 };
+        watchRow.Margin = new Thickness(0, 0, 35, 0);
+        maintenanceRow.Margin = new Thickness(0, 0, 35, 0);
         advancedContent.Children.Add(watchRow);
         advancedContent.Children.Add(advancedDivider);
         advancedContent.Children.Add(maintenanceRow);
@@ -245,22 +257,22 @@ internal static class SettingsPanelFactory
             }
             else
             {
-                autoArchiveDescription.Text = $"开启后自动归档新截图到当前游玩作品 · 已归档 {archivedCount} 张";
+                autoArchiveDescription.Text = $"自动将游玩期间的新截图归档到当前游戏 · 已归档 {archivedCount} 张";
             }
 
             archiveRootDescription.Text = settings.ArchiveRoot;
 
             capturePresetCombo.IsEnabled = settings.AutoArchiveEnabled;
             capturePresetDescription.Text = !settings.AutoArchiveEnabled
-                ? "自动归档已关闭，开启后生效。"
+                ? "自动归档已关闭，开启后生效"
                 : settings.CapturePreset switch
                 {
                     CapturePresets.MagpieAndWindowsInGame =>
-                        "游戏运行时自动归档 Magpie 及 Windows 原生 / PixPin / Snipaste 等截图。",
+                        "游戏运行时，归档监视目录下的全部截图",
                     CapturePresets.Custom =>
                         $"自定义规则：{settings.FileNamePatterns}",
                     _ =>
-                        "仅归档 Magpie 截图，不误伤平时截屏。"
+                        "仅归档 Magpie 截图，不影响其他截图"
                 };
 
             bool isAutoWatch = string.IsNullOrWhiteSpace(settings.WatchDirectory);
@@ -389,16 +401,72 @@ internal static class SettingsPanelFactory
             OpenDirectory(resolved, createIfMissing: false, log);
         };
 
+        CancellationTokenSource? maintenanceResetCts = null;
+
+        void CancelMaintenanceReset()
+        {
+            if (maintenanceResetCts is not null)
+            {
+                try
+                {
+                    maintenanceResetCts.Cancel();
+                }
+                catch
+                {
+                }
+
+                maintenanceResetCts.Dispose();
+                maintenanceResetCts = null;
+            }
+        }
+
+        async Task ResetMaintenanceDescriptionAfterDelayAsync(CancellationTokenSource cts, int durationMs)
+        {
+            try
+            {
+                await Task.Delay(durationMs, cts.Token);
+                if (!cts.IsCancellationRequested && root.IsLoaded)
+                {
+                    maintenanceDescription.Text = defaultMaintenanceText;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (ReferenceEquals(maintenanceResetCts, cts))
+                {
+                    maintenanceResetCts = null;
+                }
+
+                cts.Dispose();
+            }
+        }
+
+        void ShowTransientMaintenanceStatus(string statusText, int durationMs = 4000)
+        {
+            CancelMaintenanceReset();
+            maintenanceDescription.Text = statusText;
+            var cts = new CancellationTokenSource();
+            maintenanceResetCts = cts;
+            _ = ResetMaintenanceDescriptionAfterDelayAsync(cts, durationMs);
+        }
+
         openDataButton.Click += (_, _) => OpenDirectory(store.DataDirectory, createIfMissing: true, log);
         pruneButton.Click += async (_, _) =>
         {
+            CancelMaintenanceReset();
             pruneButton.IsEnabled = false;
             try
             {
                 int missingCount = await Task.Run(() => store.CountMissingFiles(settings.ArchiveRoot));
                 if (missingCount == 0)
                 {
-                    maintenanceDescription.Text = $"索引完整，无需清理 · {store.DataDirectory}";
+                    ShowTransientMaintenanceStatus($"索引完整，无需清理 · {store.DataDirectory}");
                     return;
                 }
 
@@ -431,14 +499,14 @@ internal static class SettingsPanelFactory
                 int removed = await Task.Run(() => store.PruneMissingFiles(settings.ArchiveRoot));
                 ScreenshotAlbumPage.InvalidateCache();
                 ThumbnailLoader.Clear();
-                maintenanceDescription.Text = removed > 0
+                ShowTransientMaintenanceStatus(removed > 0
                     ? $"已清理 {removed} 条失联记录 · {store.DataDirectory}"
-                    : $"索引完整，无需清理 · {store.DataDirectory}";
+                    : $"索引完整，无需清理 · {store.DataDirectory}");
                 RefreshDescriptions();
             }
             catch (Exception ex)
             {
-                maintenanceDescription.Text = $"清理失败：{ex.Message}";
+                ShowTransientMaintenanceStatus($"清理失败：{ex.Message}", durationMs: 6000);
                 log(InfoBarSeverity.Warning, $"清理失联索引失败: {ex.Message}");
             }
             finally
@@ -451,6 +519,7 @@ internal static class SettingsPanelFactory
         ApplyCardTheme();
         root.Loaded += (_, _) => ApplyCardTheme();
         root.ActualThemeChanged += (_, _) => ApplyCardTheme();
+        root.Unloaded += (_, _) => CancelMaintenanceReset();
         return root;
     }
 
@@ -475,7 +544,7 @@ internal static class SettingsPanelFactory
             Background = AlbumTheme.GetBrush(initialTheme, AlbumTheme.Layer),
             BorderBrush = AlbumTheme.GetBrush(initialTheme, AlbumTheme.Stroke),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(15, 12, 15, 12),
+            Padding = new Thickness(15, 12, 50, 12),
             Child = grid
         };
         return (card, descriptionBlock);

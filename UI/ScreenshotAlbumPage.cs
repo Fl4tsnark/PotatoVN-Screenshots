@@ -2374,6 +2374,105 @@ public sealed class ScreenshotAlbumPage : Page
         }
     }
 
+    private async Task BatchRestoreToSourceAsync()
+    {
+        if (_isBatchBusy || _selectedRecordIds.Count == 0 || Plugin.Archive is not { } archive)
+        {
+            return;
+        }
+
+        List<ScreenshotRecord> selected = GetSelectedVisibleRecords();
+        if (selected.Count == 0)
+        {
+            RefreshSelectionToolbar();
+            return;
+        }
+
+        var dialog = new ContentDialog
+        {
+            Title = "移回原目录",
+            Content = new TextBlock
+            {
+                Text = $"确定将已选的 {selected.Count} 张截图移回原截图目录吗？移回后将从相册移除，并自动加入截图整理的忽略名单。",
+                TextWrapping = TextWrapping.Wrap
+            },
+            PrimaryButtonText = "移回原目录",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+        ContentDialogResult result = await ShowDialogGuardedAsync(dialog);
+        if (result != ContentDialogResult.Primary || !_isPageLoaded || _disposed)
+        {
+            return;
+        }
+
+        GridScrollAnchor? scrollAnchor = CaptureGridScrollAnchor(
+            new HashSet<string>(selected.Select(static r => r.Id), StringComparer.Ordinal));
+        _isBatchBusy = true;
+        RefreshSelectionToolbar();
+        int succeeded = 0;
+        int failed = 0;
+        string? firstError = null;
+        try
+        {
+            foreach (ScreenshotRecord record in selected)
+            {
+                try
+                {
+                    string? oldPath = TryGetFullPath(record);
+                    (bool restored, _, string? error) = await archive.RestoreRecordToSourceAsync(
+                        record.Id,
+                        _settings,
+                        addToIgnoredHistory: true);
+                    if (!restored)
+                    {
+                        failed++;
+                        firstError ??= error ?? "操作失败";
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(oldPath))
+                    {
+                        ThumbnailLoader.InvalidatePath(oldPath);
+                    }
+
+                    succeeded++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    firstError ??= ex.Message;
+                }
+            }
+
+            if (failed == 0)
+            {
+                ShowPageStatus($"已移回原目录 {succeeded} 张");
+                Plugin.SafeLog(InfoBarSeverity.Success, $"已批量移回原目录：{succeeded} 张截图");
+            }
+            else
+            {
+                string message = $"批量移回原目录完成：成功 {succeeded} 张，失败 {failed} 张（{firstError ?? "操作失败"}）";
+                ShowPageStatus(message, isError: succeeded == 0);
+                Plugin.SafeLog(InfoBarSeverity.Warning, message);
+            }
+        }
+        finally
+        {
+            _isBatchBusy = false;
+            _multiSelectMode = false;
+            _selectedRecordIds.Clear();
+            CancelRefresh();
+            _refreshPending = false;
+            if (_isPageLoaded && !_disposed)
+            {
+                double preservedOffset = _scrollViewer.VerticalOffset;
+                ReloadData();
+                RenderActiveView(resetScroll: false, scrollOffsetOverride: preservedOffset, scrollAnchor: scrollAnchor);
+            }
+        }
+    }
+
     private void RenderActiveView(
         bool resetScroll,
         double? scrollOffsetOverride = null,
@@ -3252,12 +3351,29 @@ public sealed class ScreenshotAlbumPage : Page
 
         _tileRefs.Add(tileRef);
 
-        MenuFlyout? flyout = null;
         overlay.ContextRequested += (_, args) =>
         {
-            if (flyout is null)
+            if (_isBatchBusy)
             {
-                flyout = new MenuFlyout();
+                args.Handled = true;
+                return;
+            }
+
+            var flyout = new MenuFlyout();
+            if (_multiSelectMode && _selectedRecordIds.Contains(record.Id))
+            {
+                List<ScreenshotRecord> selectedBatch = GetSelectedVisibleRecords();
+                if (selectedBatch.Count > 0)
+                {
+                    PopulateBatchScreenshotContextFlyout(flyout, selectedBatch);
+                }
+                else
+                {
+                    PopulateScreenshotContextFlyout(flyout, contextRecords, index, record);
+                }
+            }
+            else
+            {
                 PopulateScreenshotContextFlyout(flyout, contextRecords, index, record);
             }
 
@@ -3696,6 +3812,30 @@ public sealed class ScreenshotAlbumPage : Page
         {
             SwitchToView("grid");
         }
+    }
+
+    private void PopulateBatchScreenshotContextFlyout(
+        MenuFlyout flyout,
+        IReadOnlyList<ScreenshotRecord> selected)
+    {
+        bool allFavorited = selected.All(static item => item.IsFavorite);
+        flyout.Items.Add(CreateContextMenuItem(
+            "修改归属…",
+            "\uE8EC",
+            () => _ = BatchReassignAsync()));
+        flyout.Items.Add(CreateContextMenuItem(
+            allFavorited ? "取消收藏" : "收藏",
+            allFavorited ? "\uE735" : "\uE734",
+            () => _ = BatchToggleFavoriteAsync()));
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(CreateContextMenuItem(
+            "移回原目录",
+            "\uE7A7",
+            () => _ = BatchRestoreToSourceAsync()));
+        flyout.Items.Add(CreateContextMenuItem(
+            "删除截图",
+            "\uE74D",
+            () => _ = BatchDeleteAsync()));
     }
 
     private void PopulateScreenshotContextFlyout(

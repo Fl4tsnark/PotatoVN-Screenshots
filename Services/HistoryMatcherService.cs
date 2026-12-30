@@ -142,11 +142,18 @@ internal sealed class HistoryMatcherService
             .ConfigureAwait(false);
         plan.LoadedPlaySessionsCount = sessions.Count;
 
-        var ignoredSet = new HashSet<string>(
-            (settings.IgnoredHistorySha256Prefixes ?? Enumerable.Empty<string>())
-                .Where(static key => !string.IsNullOrWhiteSpace(key))
-                .Select(static key => key.Trim()),
-            StringComparer.OrdinalIgnoreCase);
+        var ignoredOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (settings.IgnoredHistorySha256Prefixes is { Count: > 0 } ignoredPrefixes)
+        {
+            for (int i = 0; i < ignoredPrefixes.Count; i++)
+            {
+                string? rawKey = ignoredPrefixes[i];
+                if (!string.IsNullOrWhiteSpace(rawKey))
+                {
+                    ignoredOrder[rawKey.Trim()] = i;
+                }
+            }
+        }
 
         var matcherItems = new List<HistoryScreenshotItem>();
         foreach ((string path, bool isBaseMatch) in matchedFiles)
@@ -236,7 +243,7 @@ internal sealed class HistoryMatcherService
                 continue;
             }
 
-            if (ignoredSet.Count > 0 && ignoredSet.Contains(sha256Prefix))
+            if (ignoredOrder.Count > 0 && ignoredOrder.ContainsKey(sha256Prefix))
             {
                 item.SelectedForArchive = false;
                 plan.IgnoredCount++;
@@ -319,7 +326,12 @@ internal sealed class HistoryMatcherService
         }
 
         plan.IgnoredItems = plan.IgnoredItems
-            .OrderByDescending(static item => item.CapturedAt)
+            .OrderByDescending(item =>
+                !string.IsNullOrWhiteSpace(item.Sha256Prefix) &&
+                ignoredOrder.TryGetValue(item.Sha256Prefix.Trim(), out int order)
+                    ? order
+                    : -1)
+            .ThenByDescending(static item => item.CapturedAt)
             .ToList();
 
         Dictionary<DateOnly, List<HistoryCandidate>> dayCandidates = BuildDayCandidates(matcherItems, games);

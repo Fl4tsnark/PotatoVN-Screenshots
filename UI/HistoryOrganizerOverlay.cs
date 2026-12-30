@@ -2307,13 +2307,11 @@ internal sealed class HistoryOrganizerOverlay : Grid
             _settings = Plugin.Store.UpdateSettings(latest =>
             {
                 latest.IgnoredHistorySha256Prefixes ??= new List<string>();
-                var existing = new HashSet<string>(latest.IgnoredHistorySha256Prefixes, StringComparer.OrdinalIgnoreCase);
                 foreach (string key in keysToAdd)
                 {
-                    if (existing.Add(key))
-                    {
-                        latest.IgnoredHistorySha256Prefixes.Add(key);
-                    }
+                    latest.IgnoredHistorySha256Prefixes.RemoveAll(prefix =>
+                        string.Equals(prefix?.Trim(), key, StringComparison.OrdinalIgnoreCase));
+                    latest.IgnoredHistorySha256Prefixes.Add(key);
                 }
             });
         }
@@ -2352,8 +2350,26 @@ internal sealed class HistoryOrganizerOverlay : Grid
                 }
             }
 
+            var ignoredOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (_settings.IgnoredHistorySha256Prefixes is { Count: > 0 } ignoredPrefixes)
+            {
+                for (int i = 0; i < ignoredPrefixes.Count; i++)
+                {
+                    string? rawKey = ignoredPrefixes[i];
+                    if (!string.IsNullOrWhiteSpace(rawKey))
+                    {
+                        ignoredOrder[rawKey.Trim()] = i;
+                    }
+                }
+            }
+
             _plan.IgnoredItems = _plan.IgnoredItems
-                .OrderByDescending(static item => item.CapturedAt)
+                .OrderByDescending(item =>
+                    !string.IsNullOrWhiteSpace(item.Sha256Prefix) &&
+                    ignoredOrder.TryGetValue(item.Sha256Prefix.Trim(), out int order)
+                        ? order
+                        : -1)
+                .ThenByDescending(static item => item.CapturedAt)
                 .ToList();
             RecountPlanConfidences(_plan);
             RenderPlan(_plan, resetScroll: false);
@@ -2818,12 +2834,46 @@ internal sealed class HistoryOrganizerOverlay : Grid
 
     private async Task RestoreAllIgnoredAsync()
     {
-        if (!_isOpen || _isScanning || _isExecuting || _plan is null)
+        if (!_isOpen || _isScanning || _isExecuting || _isRestoring || _plan is null)
         {
             return;
         }
 
+        int totalIgnored = Math.Max(
+            _plan.IgnoredItems.Count,
+            _settings.IgnoredHistorySha256Prefixes?.Count ?? 0);
+        if (totalIgnored == 0)
+        {
+            return;
+        }
+
+        var content = new TextBlock
+        {
+            Text = $"确定清空全部 {totalIgnored} 条忽略记录并重新扫描吗？这些截图将重新出现在待整理列表中。",
+            TextWrapping = TextWrapping.Wrap
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "全部恢复已忽略截图",
+            Content = content,
+            PrimaryButtonText = "全部恢复",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close
+        };
+
         long session = _openSessionVersion;
+        ContentDialogResult result = await _showDialog(dialog);
+        if (result != ContentDialogResult.Primary ||
+            !_isOpen ||
+            session != _openSessionVersion ||
+            _isScanning ||
+            _isExecuting ||
+            _isRestoring ||
+            _plan is null)
+        {
+            return;
+        }
+
         try
         {
             _settings = Plugin.Store.UpdateSettings(latest =>

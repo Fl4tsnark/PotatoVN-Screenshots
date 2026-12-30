@@ -305,12 +305,9 @@ internal sealed class ScreenshotArchiveService
                         _store.UpdateSettings(latestSettings =>
                         {
                             latestSettings.IgnoredHistorySha256Prefixes ??= new List<string>();
-                            bool exists = latestSettings.IgnoredHistorySha256Prefixes.Any(prefix =>
+                            latestSettings.IgnoredHistorySha256Prefixes.RemoveAll(prefix =>
                                 string.Equals(prefix?.Trim(), key, StringComparison.OrdinalIgnoreCase));
-                            if (!exists)
-                            {
-                                latestSettings.IgnoredHistorySha256Prefixes.Add(key);
-                            }
+                            latestSettings.IgnoredHistorySha256Prefixes.Add(key);
                         });
                     }
                     catch (Exception ex)
