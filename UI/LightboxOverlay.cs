@@ -1277,23 +1277,12 @@ internal sealed class LightboxOverlay : Grid
     {
         _favoriteIcon.Glyph = record.IsFavorite ? "\uE735" : "\uE734";
         ToolTipService.SetToolTip(_favoriteButton, record.IsFavorite ? "取消收藏" : "收藏");
-        if (record.IsFavorite)
-        {
-            Color favorite = ResolveFavoriteColor();
-            var favoriteBrush = new SolidColorBrush(favorite);
-            var favoriteBackground = new SolidColorBrush(Color.FromArgb(46, favorite.R, favorite.G, favorite.B));
-            var favoriteBorder = new SolidColorBrush(Color.FromArgb(110, favorite.R, favorite.G, favorite.B));
-            _favoriteButton.Background = favoriteBackground;
-            _favoriteButton.BorderBrush = favoriteBorder;
-            AlbumTheme.SetResourceBrush(_favoriteButton, "ButtonBackground", favoriteBackground);
-            AlbumTheme.SetResourceBrush(_favoriteButton, "ButtonBorderBrush", favoriteBorder);
-            SetButtonForeground(_favoriteButton, favoriteBrush);
-        }
-        else
-        {
-            StyleFluentButton(_favoriteButton, AlbumTheme.ControlCornerRadius, filled: true);
-            SetButtonForeground(_favoriteButton, AlbumTheme.GetBrush(null, AlbumTheme.Primary));
-        }
+        StyleFluentButton(_favoriteButton, AlbumTheme.ControlCornerRadius, filled: true);
+        SetButtonForeground(
+            _favoriteButton,
+            record.IsFavorite
+                ? new SolidColorBrush(ResolveFavoriteColor())
+                : AlbumTheme.GetBrush(null, AlbumTheme.Primary));
     }
 
     private static void StyleFluentButton(Button button, double cornerRadius, bool filled)

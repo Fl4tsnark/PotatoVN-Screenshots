@@ -31,8 +31,21 @@ public sealed class ScreenshotAlbumPage : Page
     private static readonly SolidColorBrush WhiteBrush = new(Color.FromArgb(255, 255, 255, 255));
     private static readonly SolidColorBrush GoldBrush = new(Color.FromArgb(255, 251, 191, 36));
     private static readonly SolidColorBrush TileLetterboxBrush = new(Microsoft.UI.Colors.Black);
-    private static readonly SolidColorBrush FavoriteBadgeBrush = new(Color.FromArgb(170, 10, 12, 16));
     private static readonly SolidColorBrush SelectionUncheckedBrush = new(Color.FromArgb(64, 0, 0, 0));
+    private static readonly RadialGradientBrush FavoriteStarHaloBrush = CreateFavoriteStarHaloBrush();
+    private static readonly Windows.Foundation.Point[] FavoriteStarPoints =
+    [
+        new(9.00, 2.00),
+        new(10.82, 6.49),
+        new(15.66, 6.84),
+        new(11.95, 9.96),
+        new(13.11, 14.66),
+        new(9.00, 12.10),
+        new(4.89, 14.66),
+        new(6.05, 9.96),
+        new(2.34, 6.84),
+        new(7.18, 6.49)
+    ];
 
     // Preserved across sidebar tab switches so navigating away and back never resets filter/scroll or stutters.
     private static string _persistedActiveView = "grid";
@@ -3337,22 +3350,7 @@ public sealed class ScreenshotAlbumPage : Page
 
         if (record.IsFavorite)
         {
-            layers.Children.Add(new Border
-            {
-                Background = FavoriteBadgeBrush,
-                CornerRadius = new CornerRadius(AlbumTheme.ControlCornerRadius),
-                Padding = new Thickness(5, 3, 5, 3),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 6, 6, 0),
-                IsHitTestVisible = false,
-                Child = new FontIcon
-                {
-                    Glyph = "\uE735",
-                    FontSize = 12,
-                    Foreground = GoldBrush
-                }
-            });
+            layers.Children.Add(CreateFavoriteStarBadge());
         }
 
         var selectionBorder = new Border
@@ -4782,6 +4780,63 @@ public sealed class ScreenshotAlbumPage : Page
             _visibleGridRecords.Select(static record => record.Id),
             StringComparer.Ordinal);
         _selectedRecordIds.RemoveWhere(id => !visibleIds.Contains(id));
+    }
+
+    private static RadialGradientBrush CreateFavoriteStarHaloBrush()
+    {
+        var brush = new RadialGradientBrush
+        {
+            Center = new Windows.Foundation.Point(0.5, 0.53),
+            GradientOrigin = new Windows.Foundation.Point(0.5, 0.53),
+            RadiusX = 0.5,
+            RadiusY = 0.5
+        };
+        brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(115, 0, 0, 0), Offset = 0.00 });
+        brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(95, 0, 0, 0), Offset = 0.30 });
+        brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(46, 0, 0, 0), Offset = 0.52 });
+        brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(12, 0, 0, 0), Offset = 0.76 });
+        brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, 0, 0, 0), Offset = 1.00 });
+        return brush;
+    }
+
+    private static Grid CreateFavoriteStarBadge()
+    {
+        var starPoints = new PointCollection();
+        foreach (Windows.Foundation.Point pt in FavoriteStarPoints)
+        {
+            starPoints.Add(pt);
+        }
+
+        var badge = new Grid
+        {
+            Width = 28,
+            Height = 28,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 3, 3),
+            IsHitTestVisible = false
+        };
+
+        badge.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+        {
+            Width = 28,
+            Height = 28,
+            Fill = FavoriteStarHaloBrush,
+            IsHitTestVisible = false
+        });
+
+        badge.Children.Add(new Microsoft.UI.Xaml.Shapes.Polygon
+        {
+            Width = 18,
+            Height = 18,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Points = starPoints,
+            Fill = GoldBrush,
+            IsHitTestVisible = false
+        });
+
+        return badge;
     }
 
     private static void EnsureTileSelectionVisuals(TileRef tile, GridTilePalette palette)
